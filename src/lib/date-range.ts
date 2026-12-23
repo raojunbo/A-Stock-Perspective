@@ -24,6 +24,14 @@ export const TIME_RANGE_PRESETS: TimeRangePreset[] = [
 
 export const DEFAULT_TIME_RANGE_ID: TimeRangePresetId = "1m";
 
+/** 时间范围预设里需要的最大交易日数（供拉取交易日窗口对齐） */
+export function maxPresetTradingDayCount(): number {
+  const counts = TIME_RANGE_PRESETS.map((p) => p.tradingDayCount).filter(
+    (n): n is number => n != null
+  );
+  return counts.length > 0 ? Math.max(...counts) : 22;
+}
+
 const STORAGE_KEY = "astp-time-range-preset";
 
 export function loadTimeRangePreset(): TimeRangePresetId {
@@ -38,6 +46,26 @@ export function loadTimeRangePreset(): TimeRangePresetId {
 export function saveTimeRangePreset(id: TimeRangePresetId): void {
   if (typeof window === "undefined") return;
   localStorage.setItem(STORAGE_KEY, id);
+}
+
+const CHANGE_EVENT = "astp-time-range-change";
+
+/** 保存并广播时间范围变化，供页面内多个组件同步 */
+export function setTimeRangePreset(id: TimeRangePresetId): void {
+  if (typeof window === "undefined") return;
+  saveTimeRangePreset(id);
+  window.dispatchEvent(new CustomEvent<TimeRangePresetId>(CHANGE_EVENT, { detail: id }));
+}
+
+export function subscribeTimeRangePreset(
+  listener: (id: TimeRangePresetId) => void
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = (event: Event) => {
+    listener((event as CustomEvent<TimeRangePresetId>).detail);
+  };
+  window.addEventListener(CHANGE_EVENT, handler);
+  return () => window.removeEventListener(CHANGE_EVENT, handler);
 }
 
 export function filterTradingDays(

@@ -1,0 +1,329 @@
+import "server-only";
+import { cache } from "react";
+import { createClient } from "@/lib/supabase/server";
+import {
+  isDevAuthBypassEnabled,
+  isSupabaseConfigured,
+} from "@/lib/supabase/config";
+import { boardRowId } from "@/lib/board-label";
+import type {
+  BoardRecord,
+  BoardRegistry,
+  BoardStockRecord,
+  Recognition,
+  StockDailyPrice,
+} from "@/lib/types";
+
+/**
+ * 板块库页面读取（Server Component 专用）：
+ * - 使用 SSR cookie 会话客户端（受 RLS 保护）读取全局板块表与当前用户标记；
+ * - 任何查询失败只 console.warn，返回空数据，不阻断页面；
+ * - React.cache 做单次请求内去重。
+ */
+
+export type BoardPageData = {
+  registry: BoardRegistry;
+  boardStocks: BoardStockRecord[];
+  stockPricesByDay: Record<string, Record<string, StockDailyPrice>>;
+  /** 生效标记（手动 > 自动），key = `${boardKey}|${thscode}` */
+  initialMarks: Record<string, Recognition>;
+  /** 系统自动标记（用于区分来源与「恢复自动」） */
+  autoMarks: Record<string, Recognition>;
+  /** 当前登录用户 id；DEV_SKIP_AUTH / 未登录时为 null（标记只读） */
+  marksUserId: string | null;
+};
+
+const EMPTY: BoardPageData = {
+  registry: {},
+  boardStocks: [],
+  stockPricesByDay: {},
+  initialMarks: {},
+  autoMarks: {},
+  marksUserId: null,
+};
+
+type BoardRegistryRow = {
+  board_key: string;
+  name: string;
+  start_date: string;
+  end_date: string | null;
+  grouped_dates: string[] | null;
+  created_at: string;
+  updated_at: string;
+};
+
+type BoardStockRow = {
+  board_key: string;
+  thscode: string;
+  name: string;
+  ticker: string | null;
+  joined_date: string;
+};
+
+type StockDailyPriceRow = {
+  thscode: string;
+  trade_date: string;
+  date_ms: number | null;
+  ticker: string | null;
+  open_price: number | null;
+  high_price: number | null;
+  low_price: number | null;
+  close_price: number | null;
+  prev_price: number | null;
+  price_change: number | null;
+  price_change_ratio_pct: number | null;
+  volume: number | null;
+  turnover: number | null;
+  adjust: string | null;
+};
+
+type MarkRow = {
+  board_key: string;
+  thscode: string;
+  mark: Recognition;
+};
+
+function num(value: unknown, fallback = 0): number {
+  const parsed = typeof value === "string" ? Number(value) : value;
+  return typeof parsed === "number" && Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function rowToPrice(row: StockDailyPriceRow): StockDailyPrice {
+  const adjust =
+    row.adjust === "none" || row.adjust === "backward" ? row.adjust : "forward";
+  return {
+    thscode: row.thscode,
+    tradeDate: row.trade_date,
+    dateMs: row.date_ms ?? undefined,
+    ticker: row.ticker ?? row.thscode.split(".")[0],
+    openPrice: num(row.open_price),
+    highPrice: num(row.high_price),
+    lowPrice: num(row.low_price),
+    closePrice: num(row.close_price),
+    prevPrice: num(row.prev_price),
+    priceChange: num(row.price_change),
+    priceChangeRatioPct: num(row.price_change_ratio_pct),
+    volume: num(row.volume),
+    turnover: num(row.turnover),
+    adjust,
+  };
+}
+
+const PAGE_SIZE = 1000;
+
+/**
+ * 分页读取全量结果（Supabase/PostgREST 单次最多返回 1000 行）。
+ * 首页带 count，剩余页并发拉取，避免行情等大表串行等待。
+ */
+async function safeQuery<T>(
+  label: string,
+  fn: (
+    from: number,
+    to: number,
+    withCount: boolean
+  ) => PromiseLike<{ data: T[] | null; error: unknown; count?: number | null }>
+): Promise<T[]> {
+  try {
+    const first = await fn(0, PAGE_SIZE - 1, true);
+    if (first.error) throw first.error;
+    const rows: T[] = [...(first.data ?? [])];
+    const total = first.count ?? rows.length;
+    const pageCount = Math.ceil(total / PAGE_SIZE);
+    if (pageCount <= 1) return rows;
+    const rest = await Promise.all(
+      Array.from({ length: pageCount - 1 }, (_, index) => {
+        const from = (index + 1) * PAGE_SIZE;
+        return Promise.resolve(fn(from, from + PAGE_SIZE - 1, false)).then((res) => {
+          if (res.error) throw res.error;
+          return res.data ?? [];
+        });
+      })
+    );
+    for (const page of rest) rows.push(...page);
+    return rows;
+  } catch (error) {
+    console.warn(
+      `[boards/queries] 查询 ${label} 失败：`,
+      error instanceof Error ? error.message : error
+    );
+    return [];
+  }
+}
+
+export const loadBoardPageData = cache(
+  async (datesKey: string): Promise<BoardPageData> => {
+    if (!isSupabaseConfigured()) return EMPTY;
+
+    let supabase: Awaited<ReturnType<typeof createClient>>;
+    try {
+      supabase = await createClient();
+    } catch (error) {
+      console.warn(
+        "[boards/queries] 创建 Supabase 服务端客户端失败：",
+        error instanceof Error ? error.message : error
+      );
+      return EMPTY;
+    }
+
+    const dates = datesKey ? datesKey.split(",") : [];
+
+    // 用户会话与其他表查询并行，避免串行等待
+    const userIdPromise: Promise<string | null> = isDevAuthBypassEnabled()
+      ? Promise.resolve(null)
+      : supabase.auth
+          .getUser()
+          .then(({ data }) => data.user?.id ?? null)
+          .catch(() => null);
+
+    const registryRowsPromise = safeQuery<BoardRegistryRow>(
+      "board_registry",
+      (from, to, withCount) =>
+        supabase
+          .from("board_registry")
+          .select(
+            "board_key, name, start_date, end_date, grouped_dates, created_at, updated_at",
+            withCount ? { count: "exact" } : undefined
+          )
+          .order("board_key", { ascending: true })
+          .range(from, to)
+          .then((res) => ({
+            data: res.data as BoardRegistryRow[] | null,
+            error: res.error,
+            count: res.count,
+          }))
+    );
+    const boardStocksPromise = safeQuery<BoardStockRow>(
+      "board_stocks",
+      (from, to, withCount) =>
+        supabase
+          .from("board_stocks")
+          .select(
+            "board_key, thscode, name, ticker, joined_date",
+            withCount ? { count: "exact" } : undefined
+          )
+          .order("board_key", { ascending: true })
+          .order("thscode", { ascending: true })
+          .range(from, to)
+          .then((res) => ({
+            data: res.data as BoardStockRow[] | null,
+            error: res.error,
+            count: res.count,
+          }))
+    );
+    const autoMarksPromise = safeQuery<MarkRow>("board_auto_marks", (from, to, withCount) =>
+      supabase
+        .from("board_auto_marks")
+        .select("board_key, thscode, mark", withCount ? { count: "exact" } : undefined)
+        .order("board_key", { ascending: true })
+        .order("thscode", { ascending: true })
+        .range(from, to)
+        .then((res) => ({
+          data: res.data as MarkRow[] | null,
+          error: res.error,
+          count: res.count,
+        }))
+    );
+    const userMarksPromise: Promise<MarkRow[]> = userIdPromise.then((userId) =>
+      userId
+        ? safeQuery<MarkRow>("board_user_marks", (from, to, withCount) =>
+            supabase
+              .from("board_user_marks")
+              .select("board_key, thscode, mark", withCount ? { count: "exact" } : undefined)
+              .eq("user_id", userId)
+              .order("board_key", { ascending: true })
+              .order("thscode", { ascending: true })
+              .range(from, to)
+              .then((res) => ({
+                data: res.data as MarkRow[] | null,
+                error: res.error,
+                count: res.count,
+              }))
+          )
+        : []
+    );
+    const priceRowsPromise: Promise<StockDailyPriceRow[]> =
+      dates.length > 0
+        ? safeQuery<StockDailyPriceRow>(
+            "stock_daily_prices",
+            (from, to, withCount) =>
+              supabase
+                .from("stock_daily_prices")
+                .select(
+                  // 页面网格/生命周期仅需收盘价与涨跌幅，减少大表传输量
+                  "thscode, trade_date, close_price, prev_price, price_change_ratio_pct",
+                  withCount ? { count: "exact" } : undefined
+                )
+                .in("trade_date", dates)
+                .order("trade_date", { ascending: true })
+                .order("thscode", { ascending: true })
+                .range(from, to)
+                .then((res) => ({
+                  data: res.data as StockDailyPriceRow[] | null,
+                  error: res.error,
+                  count: res.count,
+                }))
+          )
+        : Promise.resolve<StockDailyPriceRow[]>([]);
+
+    const [registryRows, stockRows, autoRows, userRows, priceRows, userId] =
+      await Promise.all([
+        registryRowsPromise,
+        boardStocksPromise,
+        autoMarksPromise,
+        userMarksPromise,
+        priceRowsPromise,
+        userIdPromise,
+      ]);
+
+    const registry: BoardRegistry = {};
+    for (const row of registryRows) {
+      const record: BoardRecord = {
+        boardKey: row.board_key,
+        name: row.name,
+        startDate: row.start_date,
+        endDate: row.end_date,
+        groupedDates: Array.isArray(row.grouped_dates) ? row.grouped_dates : [],
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+      registry[record.boardKey] = record;
+    }
+
+    const boardStocks: BoardStockRecord[] = stockRows.map((row) => ({
+      boardKey: row.board_key,
+      thscode: row.thscode,
+      name: row.name,
+      ticker: row.ticker ?? row.thscode.split(".")[0],
+      joinedDate: row.joined_date,
+    }));
+
+    const stockPricesByDay: Record<string, Record<string, StockDailyPrice>> = {};
+    for (const row of priceRows) {
+      const price = rowToPrice(row);
+      if (!stockPricesByDay[price.tradeDate]) stockPricesByDay[price.tradeDate] = {};
+      stockPricesByDay[price.tradeDate][price.thscode] = price;
+    }
+
+    const autoMarks: Record<string, Recognition> = {};
+    for (const row of autoRows) {
+      autoMarks[boardRowId(row.board_key, row.thscode)] = row.mark;
+    }
+    const userMarks: Record<string, Recognition> = {};
+    for (const row of userRows) {
+      userMarks[boardRowId(row.board_key, row.thscode)] = row.mark;
+    }
+    const initialMarks: Record<string, Recognition> = {
+      ...autoMarks,
+      ...userMarks,
+    };
+
+    return {
+      registry,
+      boardStocks,
+      stockPricesByDay,
+      initialMarks,
+      autoMarks,
+      marksUserId: userId,
+    };
+  }
+);

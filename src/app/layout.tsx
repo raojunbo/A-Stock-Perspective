@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "A-Stock Short-Term Perspective",
-  description: "热点板块梯队 · 示例（扶摇涨停池形态）",
+  description: "看清板块周期与短线情绪，持续追踪市场题材、板块生命周期与个股梯队。",
 };
 
 export default function RootLayout({
@@ -12,8 +12,15 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="zh-CN">
-      <body>{children}</body>
+    <html lang="zh-CN" className="dark" suppressHydrationWarning>
+      <body>
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function(){try{var t=localStorage.getItem("theme");if(t==="light"){document.documentElement.classList.remove("dark");}document.documentElement.style.colorScheme=t==="light"?"light":"dark";}catch(e){}})();`,
+          }}
+        />
+        {children}
+      </body>
     </html>
   );
 }

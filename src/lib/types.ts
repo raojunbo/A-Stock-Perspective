@@ -1,3 +1,14 @@
+/** 涨停分时 / 封板形态（单元格第二行展示） */
+export type LimitUpBoardStyle =
+  | "one_word"
+  | "t_shape"
+  | "fast_seal"
+  | "natural"
+  | "broken_seal"
+  | "late_seal"
+  | "floor_to_ceiling"
+  | "reversal_wrap";
+
 /** 对齐扶摇 limit-up-pool item 字段 */
 export type LimitUpPoolItem = {
   thscode: string;
@@ -14,6 +25,10 @@ export type LimitUpPoolItem = {
   seal_money: number;
   max_seal_money: number;
   open_times: number | null;
+  /** 显式形态（有则优先）；否则由 open_times、涨停时间等推断 */
+  limit_up_board_style?: LimitUpBoardStyle;
+  /** 当日曾触及跌停区后再封板 → 地天板 */
+  intraday_limit_down?: boolean;
 };
 
 export type LimitDownPoolItem = {
@@ -30,21 +45,135 @@ export type TradingDay = {
 export type CellDisplay = {
   thscode: string;
   name: string;
-  continueDayText: string;
-  limitUpTime: string;
+  /** 第二行：涨停为「连板 · 类型」，非涨停为涨跌幅等 */
+  subline: string;
   changePct: number;
   isLimitUp: boolean;
   isLimitDown: boolean;
+  /** 非涨停日收盘价（来自 stock_daily_prices） */
+  closePrice?: number;
+  limitUpBoardStyle?: LimitUpBoardStyle;
 };
+
+/** 个股辨识度（人工标记，后续由盘后作业自动生成） */
+export type Recognition = "总龙头" | "龙头" | "卡位" | "其他";
 
 export type GridRow = {
   id: string;
   themeName: string;
+  /** 题材内梯队序号（越小越靠上；首次出现时按当日连板/封单等确定） */
   trackIndex: number;
+  thscode: string;
+  displayName: string;
   cells: Record<string, CellDisplay | null>;
 };
 
 export type EchelonGridData = {
   days: TradingDay[];
   rows: GridRow[];
+};
+
+/** 板块情绪周期阶段（数据驱动，由盘后融合作业生成） */
+export const THEME_STAGES = [
+  "启动",
+  "发酵",
+  "加速",
+  "高位分歧1",
+  "高位分歧2",
+  "高位分歧3",
+] as const;
+
+export type ThemeStageLabel = (typeof THEME_STAGES)[number];
+
+/** 板块实例（Supabase board_registry 一行）：同名分词在不同时间再次成组会生成新实例 */
+export type BoardRecord = {
+  boardKey: string;
+  name: string;
+  startDate: string;
+  endDate: string | null;
+  groupedDates: string[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** boardKey -> 板块实例 */
+export type BoardRegistry = Record<string, BoardRecord>;
+
+/** 板块跟踪股票池（board_stocks 一行）：入池后永久保留，只增不删 */
+export type BoardStockRecord = {
+  boardKey: string;
+  thscode: string;
+  name: string;
+  ticker: string;
+  joinedDate: string;
+};
+
+/** 跟踪股票每日行情（stock_daily_prices 一行，字段对齐同花顺行情接口） */
+export type StockDailyPrice = {
+  thscode: string;
+  tradeDate: string;
+  dateMs?: number;
+  ticker: string;
+  openPrice: number;
+  highPrice: number;
+  lowPrice: number;
+  closePrice: number;
+  prevPrice: number;
+  priceChange: number;
+  priceChangeRatioPct: number;
+  volume: number;
+  turnover: number;
+  adjust: "none" | "forward" | "backward";
+};
+
+/** 板块汇总信息，来自概念融合结果（板块 = 涨停原因分词实例） */
+export type BoardMetaSummary = {
+  boardKey: string;
+  name: string;
+  startDate: string;
+  endDate: string | null;
+  rank: number;
+  /** 最新交易日涨停家数 */
+  latestCount: number;
+  latestMaxBoard: number;
+  latestAliveCount: number;
+  latestSealRate: number;
+  latestStage?: ThemeStageLabel;
+  peakCount: number;
+};
+
+/** 分词台账条目：当日拆出的每个 token（含被过滤的），供分词优化回溯 */
+export type NarrativeTokenStat = {
+  name: string;
+  count: number;
+  /** grouped=成组进主表（≥4家且非噪声）| below=非噪声但未达阈值 | noise=被噪声/事件词表过滤 */
+  status: "grouped" | "below" | "noise";
+  stocks: { thscode: string; name: string }[];
+};
+
+export type DailyNarrativeLedger = {
+  date: string;
+  tokens: NarrativeTokenStat[];
+};
+
+/** 题材 -> 板块（多对多） */
+export type ThemeBoardMap = Record<string, string[]>;
+
+/** 工作台市场快照（同花顺真实数据 + 概念融合产物） */
+export type MarketSnapshot = {
+  days: TradingDay[];
+  limitUpByDay: Record<string, LimitUpPoolItem[]>;
+  limitDownByDay: Record<string, LimitDownPoolItem[]>;
+  extraQuotesByDay: Record<
+    string,
+    { thscode: string; name: string; price_change_ratio_pct: number }[]
+  >;
+  themeBoards: ThemeBoardMap;
+  /** 当日涨停原因聚类板块（≥4 家分词，一 token 一板块），按家数降序 */
+  boardOrder?: string[];
+  boardMeta?: Record<string, BoardMetaSummary>;
+  /** 板块 -> 日期 -> 数据驱动的周期阶段 */
+  boardStages?: Record<string, Record<string, ThemeStageLabel>>;
+  /** 每日行情价格（用于生命周期回撤计算，不写入 fusion.json） */
+  stockPricesByDay?: Record<string, Record<string, StockDailyPrice>>;
 };
