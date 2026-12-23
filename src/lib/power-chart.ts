@@ -3,8 +3,10 @@ import type { GridRow, Recognition, TradingDay } from "./types";
 export type PowerPoint = { date: string; value: number };
 
 export type PowerLine = {
-  /** 分组名（板块名或题材名） */
+  /** 分组 key（板块实例 boardKey） */
   key: string;
+  /** 分组展示名（板块名 · 创建日），图例展示用；合并板块为合并组名 */
+  label: string;
   /** 龙头股名称 */
   name: string;
   thscode: string;
@@ -93,9 +95,11 @@ export function buildPowerChart(input: {
   groups: { key: string; rows: GridRow[] }[];
   days: TradingDay[];
   recognition: Record<string, Recognition>;
+  /** 分组 key -> 展示名（板块名 · 创建日）；缺省直接用 key */
+  labels?: Record<string, string>;
   maxLines?: number;
 }): PowerChartData {
-  const { groups, days, recognition, maxLines = 8 } = input;
+  const { groups, days, recognition, labels, maxLines = 8 } = input;
   const lines: PowerLine[] = [];
 
   for (const group of groups) {
@@ -105,6 +109,7 @@ export function buildPowerChart(input: {
     if (points.length === 0) continue;
     lines.push({
       key: group.key,
+      label: labels?.[group.key] ?? group.key,
       name: leader.displayName,
       thscode: leader.thscode,
       points,

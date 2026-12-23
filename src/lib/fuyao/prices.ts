@@ -1,16 +1,18 @@
 import type {
   BoardRegistry,
   BoardStockRecord,
+  LimitUpPoolItem,
   StockDailyPrice,
-  TradingDay,
 } from "@/lib/types";
+import { deriveDailyLimitUpFields } from "@/lib/limit-up-style";
 import { fuyaoGet } from "./client";
 
 /**
- * 跟踪股票每日行情（仅使用同花顺扶摇接口）：
- * - 当日增量：/api/a-share/prices/snapshot（thscodes 批量，不分页）
- * - 历史回填：/api/a-share/prices/historical-batch（单次最多 10 只，interval=1d，adjust=forward）
- * 字段与接口返回对齐；历史缺失的 prev_price/price_change/price_change_ratio_pct 由相邻收盘价推算。
+ * 跟踪股票行情同步（仅定时任务调用，仅同花顺扶摇接口）：
+ * - 当日快照：/api/a-share/prices/snapshot（thscodes 批量，不分页）
+ * - 只请求数据库中尚无当日价格的个股，已有价格直接跳过；不做任何历史回填
+ * - 当日进涨停池的个股，落库时一并写入连板数/涨停形态/涨停时间/开板次数/封单额
+ * 字段与接口返回对齐。
  */
 
 type SnapshotItem = {
@@ -33,70 +35,8 @@ type SnapshotResponse = {
   item: SnapshotItem[];
 };
 
-type PriceBarItem = {
-  date_ms: number;
-  open_price?: number;
-  high_price?: number;
-  low_price?: number;
-  close_price?: number;
-  volume?: number;
-  turnover?: number;
-};
-
-type HistoricalBatchResponse = {
-  interval: string;
-  adjust: string;
-  item: {
-    thscode: string;
-    timestamp?: number | null;
-    item: PriceBarItem[];
-  }[];
-};
-
-const SH_OFFSET_MS = 8 * 3600_000;
-
 function num(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function round(value: number, digits = 4): number {
-  const factor = 10 ** digits;
-  return Math.round(value * factor) / factor;
-}
-
-/** date_ms（UTC 毫秒）→ 上海时区交易日 YYYY-MM-DD */
-export function tradeDateFromMs(dateMs: number): string {
-  const date = new Date(dateMs + SH_OFFSET_MS);
-  const y = date.getUTCFullYear();
-  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const d = String(date.getUTCDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
-function dateToMs(isoDate: string, endOfDay = false): number {
-  return Date.parse(
-    `${isoDate}T${endOfDay ? "23:59:59" : "00:00:00"}+08:00`
-  );
-}
-
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  fn: (item: T) => Promise<R>
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  async function worker() {
-    while (cursor < items.length) {
-      const index = cursor;
-      cursor += 1;
-      results[index] = await fn(items[index]);
-    }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, () => worker())
-  );
-  return results;
 }
 
 /** 当日行情快照 → StockDailyPrice（adjust = none） */
@@ -150,89 +90,6 @@ export async function fetchSnapshotPrices(
   return results.flat();
 }
 
-/** 批量历史 K 线（10 只/批）→ StockDailyPrice（adjust = forward） */
-export async function fetchHistoricalPrices(
-  thscodes: string[],
-  startDate: string,
-  endDate: string
-): Promise<StockDailyPrice[]> {
-  if (thscodes.length === 0) return [];
-  const unique = [...new Set(thscodes)];
-  const chunks: string[][] = [];
-  for (let i = 0; i < unique.length; i += 10) {
-    chunks.push(unique.slice(i, i + 10));
-  }
-  const start = dateToMs(startDate);
-  const end = dateToMs(endDate, true);
-  const results = await mapWithConcurrency(chunks, 3, async (chunk) => {
-    try {
-      const data = await fuyaoGet<HistoricalBatchResponse>(
-        "/api/a-share/prices/historical-batch",
-        {
-          thscodes: chunk.join(","),
-          interval: "1d",
-          start,
-          end,
-          adjust: "forward",
-        }
-      );
-      const prices: StockDailyPrice[] = [];
-      for (const group of data.item ?? []) {
-        const thscode = group.thscode;
-        if (!thscode) continue;
-        const ticker = thscode.split(".")[0];
-        const bars = [...(group.item ?? [])].sort((a, b) => a.date_ms - b.date_ms);
-        let prevClose = 0;
-        for (const bar of bars) {
-          const tradeDate = tradeDateFromMs(bar.date_ms);
-          const closePrice = num(bar.close_price);
-          if (closePrice <= 0) continue;
-          const prevPrice = prevClose;
-          const priceChange = prevPrice > 0 ? round(closePrice - prevPrice) : 0;
-          const ratioPct =
-            prevPrice > 0 ? round(((closePrice - prevPrice) / prevPrice) * 100) : 0;
-          prices.push({
-            thscode,
-            tradeDate,
-            dateMs: bar.date_ms,
-            ticker,
-            openPrice: num(bar.open_price),
-            highPrice: num(bar.high_price),
-            lowPrice: num(bar.low_price),
-            closePrice,
-            prevPrice,
-            priceChange,
-            priceChangeRatioPct: ratioPct,
-            volume: num(bar.volume),
-            turnover: num(bar.turnover),
-            adjust: "forward",
-          });
-          prevClose = closePrice;
-        }
-      }
-      return prices;
-    } catch (error) {
-      console.warn(
-        "[prices] 拉取历史 K 线失败：",
-        error instanceof Error ? error.message : error
-      );
-      return [];
-    }
-  });
-  return results.flat();
-}
-
-export function indexPricesByDay(
-  prices: StockDailyPrice[]
-): Record<string, Record<string, StockDailyPrice>> {
-  const result: Record<string, Record<string, StockDailyPrice>> = {};
-  for (const price of prices) {
-    if (!result[price.tradeDate]) result[price.tradeDate] = {};
-    result[price.tradeDate][price.thscode] = price;
-  }
-  return result;
-}
-
 export function mergePriceMaps(
   existing: Record<string, Record<string, StockDailyPrice>>,
   additions: StockDailyPrice[]
@@ -249,22 +106,20 @@ export function mergePriceMaps(
 }
 
 /**
- * 同步跟踪股票行情：
- * - 仍在跟踪实例的成员：拉取最新交易日快照（覆盖当日）；
- * - 缺失的历史交易日：按 joined_date 前 1 个交易日起批量回填（只补缺失）。
- * 返回新增/更新的价格列表与合并后的价格映射。
+ * 同步跟踪股票当日行情（增量）：
+ * - 只处理仍在跟踪的板块成员；
+ * - 数据库中已有当日价格的股票直接跳过，只请求缺失部分；
+ * - 当日涨停池内的个股补齐派生字段后入库，页面直接读列。
  */
 export async function syncTrackedPrices(input: {
-  days: TradingDay[];
+  latestDate: string;
   boardStocks: BoardStockRecord[];
   registry: BoardRegistry;
   existingPrices: Record<string, Record<string, StockDailyPrice>>;
+  /** 当日涨停池（落库时写入连板数、涨停形态、封单额等派生字段） */
+  limitUpPool: LimitUpPoolItem[];
 }): Promise<{ prices: StockDailyPrice[]; merged: Record<string, Record<string, StockDailyPrice>> }> {
-  const { days, boardStocks, registry, existingPrices } = input;
-  const latestDate = days[days.length - 1]?.date;
-  if (!latestDate) {
-    return { prices: [], merged: existingPrices };
-  }
+  const { latestDate, boardStocks, registry, existingPrices, limitUpPool } = input;
 
   const activeBoardKeys = new Set(
     Object.values(registry)
@@ -287,67 +142,29 @@ export async function syncTrackedPrices(input: {
     return { prices: [], merged: existingPrices };
   }
 
-  const dayIndexByDate = new Map(days.map((day, index) => [day.date, index]));
-  const existingKeys = new Set<string>();
-  for (const [date, byCode] of Object.entries(existingPrices)) {
-    for (const code of Object.keys(byCode)) {
-      existingKeys.add(`${date}|${code}`);
-    }
+  // 数据库已有当日价格的个股不再请求
+  const latestExisting = existingPrices[latestDate] ?? {};
+  const missingCodes = trackedCodes.filter((code) => !latestExisting[code]);
+  const fetched = await fetchSnapshotPrices(latestDate, missingCodes);
+
+  // 当日涨停池内的个股补齐派生字段（连板数/形态/封单），随行情一起入库
+  const limitUpByCode = new Map(limitUpPool.map((item) => [item.thscode, item]));
+  const nameByCode = new Map<string, string>();
+  for (const stock of boardStocks) {
+    if (!nameByCode.has(stock.thscode)) nameByCode.set(stock.thscode, stock.name);
   }
+  const prices = fetched.map((price) => {
+    const item = limitUpByCode.get(price.thscode);
+    if (!item) return price;
+    return {
+      ...price,
+      ...deriveDailyLimitUpFields(
+        item,
+        price,
+        nameByCode.get(price.thscode) ?? item.name
+      ),
+    };
+  });
 
-  const collected: StockDailyPrice[] = [];
-  const collectedKeys = new Set<string>();
-
-  // 1) 当日快照（仍在跟踪的成员）
-  const snapshot = await fetchSnapshotPrices(latestDate, trackedCodes);
-  for (const price of snapshot) {
-    const key = `${price.tradeDate}|${price.thscode}`;
-    collected.push(price);
-    collectedKeys.add(key);
-  }
-
-  // 2) 历史回填：找出每只股票缺失的日期（从 joined_date 前 1 个交易日开始）
-  const neededByCode = new Map<string, Set<string>>();
-  const missingCodes = new Set<string>();
-  for (const [code, joinedDate] of joinedByCode) {
-    const joinedIndex = dayIndexByDate.get(joinedDate);
-    const startIndex = joinedIndex !== undefined && joinedIndex > 0 ? joinedIndex - 1 : 0;
-    const needed = new Set<string>();
-    for (let i = startIndex; i < days.length; i += 1) {
-      const date = days[i].date;
-      const key = `${date}|${code}`;
-      if (existingKeys.has(key) || collectedKeys.has(key)) continue;
-      needed.add(date);
-    }
-    if (needed.size > 0) {
-      neededByCode.set(code, needed);
-      missingCodes.add(code);
-    }
-  }
-
-  if (missingCodes.size > 0) {
-    let earliest = latestDate;
-    for (const code of missingCodes) {
-      const needed = neededByCode.get(code);
-      if (!needed) continue;
-      for (const date of needed) {
-        if (date < earliest) earliest = date;
-      }
-    }
-    const historical = await fetchHistoricalPrices(
-      [...missingCodes],
-      earliest,
-      latestDate
-    );
-    for (const price of historical) {
-      const key = `${price.tradeDate}|${price.thscode}`;
-      if (existingKeys.has(key) || collectedKeys.has(key)) continue;
-      const needed = neededByCode.get(price.thscode);
-      if (!needed || !needed.has(price.tradeDate)) continue;
-      collected.push(price);
-      collectedKeys.add(key);
-    }
-  }
-
-  return { prices: collected, merged: mergePriceMaps(existingPrices, collected) };
+  return { prices, merged: mergePriceMaps(existingPrices, prices) };
 }

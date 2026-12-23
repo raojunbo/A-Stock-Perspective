@@ -59,10 +59,25 @@ create table if not exists public.stock_daily_prices (
   volume numeric not null default 0,
   turnover numeric not null default 0,
   adjust text not null default 'forward',
+  -- 涨停日派生字段：盘后作业落库时写入（连板数/形态/涨停时间/开板次数/封单额），非涨停日为 null
+  continue_day_cnt integer,
+  limit_up_style text,
+  limit_up_time text,
+  open_times integer,
+  seal_money numeric,
+  max_seal_money numeric,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   primary key (thscode, trade_date)
 );
+
+-- 已建库的增量迁移：补齐涨停日派生字段
+alter table public.stock_daily_prices add column if not exists continue_day_cnt integer;
+alter table public.stock_daily_prices add column if not exists limit_up_style text;
+alter table public.stock_daily_prices add column if not exists limit_up_time text;
+alter table public.stock_daily_prices add column if not exists open_times integer;
+alter table public.stock_daily_prices add column if not exists seal_money numeric;
+alter table public.stock_daily_prices add column if not exists max_seal_money numeric;
 
 create index if not exists idx_stock_daily_prices_date on public.stock_daily_prices (trade_date);
 
@@ -123,3 +138,37 @@ create policy "board_user_marks_delete_own" on public.board_user_marks
 
 grant select, insert, update, delete on public.board_user_marks to authenticated;
 grant all on public.board_user_marks to service_role;
+
+-- 用户级板块合并：只影响本人视图（网格/板块排序/周期演变图），不改动 board_registry / board_stocks
+-- 注意：不建到 board_registry 的外键，避免重建板块库时连带清掉用户配置
+create table if not exists public.user_board_merges (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  group_key text not null,             -- 成员板块 key 排序拼接，同一组合唯一
+  name text not null,                  -- 用户自定义组名
+  board_keys text[] not null,          -- 被合并的板块实例 key
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, group_key)
+);
+
+alter table public.user_board_merges enable row level security;
+
+drop policy if exists "user_board_merges_select_own" on public.user_board_merges;
+create policy "user_board_merges_select_own" on public.user_board_merges
+  for select using (auth.uid() = user_id);
+drop policy if exists "user_board_merges_insert_own" on public.user_board_merges;
+create policy "user_board_merges_insert_own" on public.user_board_merges
+  for insert with check (auth.uid() = user_id);
+drop policy if exists "user_board_merges_update_own" on public.user_board_merges;
+create policy "user_board_merges_update_own" on public.user_board_merges
+  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists "user_board_merges_delete_own" on public.user_board_merges;
+create policy "user_board_merges_delete_own" on public.user_board_merges
+  for delete using (auth.uid() = user_id);
+
+grant select, insert, update, delete on public.user_board_merges to authenticated;
+grant all on public.user_board_merges to service_role;
+
+-- 合并视图里的辨识度标记以虚拟板块 key（merge:...）落库，去掉 board_key 外键约束
+alter table public.board_user_marks
+  drop constraint if exists board_user_marks_board_key_fkey;

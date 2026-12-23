@@ -3,6 +3,8 @@ import {
   formatNonLimitUpSubline,
   inferLimitUpBoardStyle,
   isActiveLimitUpItem,
+  isLimitDownPct,
+  isLimitUpPct,
   type LimitUpStyleContext,
 } from "./limit-up-style";
 import type {
@@ -27,21 +29,6 @@ function parseTime(t: string): number {
 
 function normalizeReason(r: string | null | undefined): string {
   return (r?.trim() || REASON_UNKNOWN).trim();
-}
-
-/** 涨跌停幅度：创业板/科创板 20%，北交所 30%，主板 ST 5%，其余 10% */
-function limitPctOf(thscode: string, isSt = false): number {
-  if (thscode.startsWith("30") || thscode.startsWith("68")) return 20;
-  if (/^(8|4|92)/.test(thscode)) return 30;
-  return isSt ? 5 : 10;
-}
-
-function isLimitUpPct(pct: number, thscode: string, isSt = false): boolean {
-  return pct >= limitPctOf(thscode, isSt) - 0.15;
-}
-
-function isLimitDownPct(pct: number, thscode: string, isSt = false): boolean {
-  return pct <= -(limitPctOf(thscode, isSt) - 0.15);
 }
 
 function isLimitDownQuote(price: StockDailyPrice, name: string): boolean {

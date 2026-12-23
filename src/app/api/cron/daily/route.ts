@@ -7,11 +7,12 @@ export const runtime = "nodejs";
 export const maxDuration = 60;
 
 /**
- * 盘后作业（定时触发，Vercel Cron 15:01）：强制重建概念融合数据、板块库/成员/每日行情并落盘 .data/fuyao/fusion.json。
+ * 盘后作业（定时触发，Vercel Cron 15:01）：增量抓取最近收盘日涨停池与数据库中缺失的当日行情，
+ * 重算概念融合，并把板块实例 / 跟踪成员 / 每日行情写回 Supabase。
+ * - 页面请求只读 Supabase 三表并现算快照，不触发任何同花顺抓取
  * - 调度方：Vercel Cron（vercel.json crons，UTC 07:01 = 北京时间 15:01 周一至周五，设置项目环境变量 CRON_SECRET 后自动携带
  *   Authorization: Bearer <CRON_SECRET>）或任意外部 cron / GitHub Actions。
  * - 未配置 CRON_SECRET 或不匹配一律 401。
- * - 产物由 getWorkbenchData 会话内直接复用，页面请求不再重复计算。
  */
 export async function GET(request: Request) {
   const secret = process.env.CRON_SECRET;

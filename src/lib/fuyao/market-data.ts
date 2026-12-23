@@ -9,7 +9,7 @@ import type {
   TradingDay,
 } from "@/lib/types";
 import { fuyaoGet } from "./client";
-import { buildConceptFusion } from "./concept-fusion";
+import { buildConceptFusion, type FusionPools } from "./concept-fusion";
 import {
   readBoardRegistry,
   readStockPrices,
@@ -21,19 +21,18 @@ import { syncTrackedPrices } from "./prices";
 
 /**
  * 同花顺真实数据源（涨停原因分词板块流程，纯规则无 AI 语义分析）：
- * - 交易日历 → 最近 66 个已收盘交易日，逐日拉涨停池（原始涨停原因保留在缓存；跌停池/炸板池不再拉取）
+ * - 只由定时任务（/api/cron/daily）抓取与构建：最近收盘日涨停池 + 数据库中缺失的当日行情，全程增量
+ * - 页面请求只读 Supabase 三表（板块实例/成员/每日行情）并现算快照，不发起任何同花顺请求
  * - 概念融合：当日涨停原因拆词聚类（≥4 家成组）一 token 一板块；板块成员 = 当日原因含该分词的个股（多归属）
- * - 板块库：Supabase 全局板块库（涨停原因分词累积实例化，按龙头回撤 50% 结束跟踪），盘后作业每日 15:01 更新
- * - 跟踪股票池与每日行情：board_stocks 入池后永久保留；stock_daily_prices 按股票记录每日行情（仅同花顺扶摇接口）
+ * - 板块库：Supabase 全局板块库（涨停原因分词累积实例化，按龙头回撤 50% 结束跟踪）
+ * - 跟踪股票池与每日行情：board_stocks 入池后永久保留；stock_daily_prices 按股票记录每日行情
  * - 逐日分词台账（全部 token 含噪声过滤/未达阈值）落盘 .data/fuyao/narratives，供分词优化回溯
- * - 融合产物落盘 .data/fuyao/fusion.json，会话内直接复用；盘后作业经 /api/cron/daily 强制重建
  * - 每日原始涨停池落盘 .data/fuyao/pools，历史数据不变可长期复用
  */
 
 const CACHE_ROOT = path.join(process.cwd(), ".data", "fuyao");
 const POOLS_DIR = path.join(CACHE_ROOT, "pools");
 const NARRATIVES_DIR = path.join(CACHE_ROOT, "narratives");
-const FUSION_FILE = path.join(CACHE_ROOT, "fusion.json");
 const SH_OFFSET_MS = 8 * 3600_000;
 const DAY_MS = 24 * 3600_000;
 /** 收盘后多久视为当日数据已定稿（15:01 与盘后定时作业对齐） */
@@ -172,10 +171,7 @@ async function readCachedPools(date: string): Promise<RawPools | null> {
   return null;
 }
 
-async function loadDayPools(day: TradingDay): Promise<RawPools> {
-  const cached = await readCachedPools(day.date);
-  if (cached) return cached;
-
+async function fetchDayPools(day: TradingDay): Promise<RawPools> {
   // 跌停池、炸板池暂不需要：非涨停行情由 stock_daily_prices 提供
   const limitUp = await fetchPaged<ApiLimitUpItem>(
     "/api/a-share/special-data/limit-up-pool",
@@ -196,26 +192,6 @@ async function loadDayPools(day: TradingDay): Promise<RawPools> {
   }
 
   return pools;
-}
-
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  fn: (item: T) => Promise<R>
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  async function worker() {
-    while (cursor < items.length) {
-      const index = cursor;
-      cursor += 1;
-      results[index] = await fn(items[index]);
-    }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, () => worker())
-  );
-  return results;
 }
 
 /**
@@ -245,11 +221,11 @@ async function writeNarrativeLedgers(
   }
 }
 
-async function buildLiveSnapshot(): Promise<MarketSnapshot> {
-  const days = await fetchRecentTradingDays(maxPresetTradingDayCount());
-  if (days.length === 0) throw new Error("同花顺交易日历返回为空");
-
-  const poolsByDay = await mapWithConcurrency(days, 4, loadDayPools);
+/** 融合 + 板块库写回 + 当日行情同步（仅定时任务调用） */
+async function fuseAndSync(
+  days: TradingDay[],
+  poolsByDay: FusionPools[]
+): Promise<MarketSnapshot> {
   // 跌停池、炸板池不再拉取；非涨停行情由 stock_daily_prices 提供
   const limitDownByDay: Record<string, LimitDownPoolItem[]> = {};
   days.forEach((day) => {
@@ -268,10 +244,11 @@ async function buildLiveSnapshot(): Promise<MarketSnapshot> {
 
   if (registryRead.ok) {
     const synced = await syncTrackedPrices({
-      days,
+      latestDate: days[days.length - 1].date,
       boardStocks: fusion.boardStocks,
       registry: fusion.boardRegistry,
       existingPrices,
+      limitUpPool: poolsByDay[poolsByDay.length - 1]?.limitUp ?? [],
     });
     if (synced.prices.length > 0) {
       // 用补齐后的每日行情重新推演生命周期（龙头回撤 50% → 结束跟踪）
@@ -299,114 +276,38 @@ async function buildLiveSnapshot(): Promise<MarketSnapshot> {
   };
 }
 
-type FusionCache = {
-  sessionKey: string;
-  generatedAt: number;
-  snapshot: MarketSnapshot;
-};
+/**
+ * 定时任务构建（增量）：只取最近收盘日涨停池，历史交易日仅读本地缓存，缺失就跳过。
+ * - 当最近收盘日就是今天时强制重拉，避免盘中缓存的半成品数据被收盘后复用；
+ * - 冷启动（无缓存）时窗口只有最近收盘日一天。
+ */
+async function buildIncrementalSnapshot(): Promise<MarketSnapshot> {
+  const calendar = await fetchRecentTradingDays(maxPresetTradingDayCount());
+  if (calendar.length === 0) throw new Error("同花顺交易日历返回为空");
 
-async function readFusionCache(key: string): Promise<MarketSnapshot | null> {
-  try {
-    const parsed = JSON.parse(await fs.readFile(FUSION_FILE, "utf8")) as FusionCache;
-    if (parsed?.sessionKey === key && parsed.snapshot?.days) return parsed.snapshot;
-  } catch {
-    // 无缓存
+  const latestDate = calendar[calendar.length - 1].date;
+  const today = isoFromYmd(shanghaiNow().ymd);
+  const days: TradingDay[] = [];
+  const poolsByDay: FusionPools[] = [];
+
+  for (const day of calendar) {
+    const cached = await readCachedPools(day.date);
+    const isLatest = day.date === latestDate;
+    if (isLatest && (day.date === today || !cached)) {
+      poolsByDay.push(await fetchDayPools(day));
+      days.push(day);
+      continue;
+    }
+    if (!cached) continue;
+    poolsByDay.push(cached);
+    days.push(day);
   }
-  return null;
+
+  return fuseAndSync(days, poolsByDay);
 }
 
-async function writeFusionCache(key: string, snapshot: MarketSnapshot): Promise<void> {
-  try {
-    await fs.mkdir(CACHE_ROOT, { recursive: true });
-    await fs.writeFile(
-      FUSION_FILE,
-      JSON.stringify({
-        sessionKey: key,
-        generatedAt: Date.now(),
-        snapshot,
-      } satisfies FusionCache)
-    );
-  } catch {
-    // 写盘失败（只读环境等）不影响本次使用
-  }
-}
-
-let liveCache: { key: string; snapshot: MarketSnapshot } | null = null;
-let liveInflight: { key: string; promise: Promise<MarketSnapshot> } | null = null;
-
-function sessionKey(): string {
-  const now = shanghaiNow();
-  return `${now.ymd}:${now.minutes >= SESSION_CLOSED_MINUTES ? "closed" : "open"}`;
-}
-
-/** 会话内优先读取 fusion.json 产物，缺失或过期时现算并落盘 */
-export async function getLiveSnapshot(): Promise<MarketSnapshot> {
-  const key = sessionKey();
-  if (liveCache?.key === key) return liveCache.snapshot;
-  if (liveInflight?.key === key) return liveInflight.promise;
-
-  const promise = (async () => {
-    const cached = await readFusionCache(key);
-    if (cached) return cached;
-    const snapshot = await buildLiveSnapshot();
-    await writeFusionCache(key, snapshot);
-    return snapshot;
-  })()
-    .then((snapshot) => {
-      liveCache = { key, snapshot };
-      return snapshot;
-    })
-    .finally(() => {
-      if (liveInflight?.key === key) liveInflight = null;
-    });
-
-  liveInflight = { key, promise };
-  return promise;
-}
-
-/** 盘后作业入口：跳过缓存强制重建融合数据并落盘（/api/cron/daily 调用） */
+/** 定时任务入口：增量抓取最近收盘日涨停池与缺失行情，重算融合并落库（/api/cron/daily 调用） */
 export async function refreshLiveSnapshot(): Promise<MarketSnapshot> {
-  const key = sessionKey();
-  const snapshot = await buildLiveSnapshot();
-  await writeFusionCache(key, snapshot);
-  liveCache = { key, snapshot };
-  return snapshot;
+  return buildIncrementalSnapshot();
 }
 
-export type MarketDataSource =
-  | { kind: "live"; asOf: string }
-  | { kind: "error"; error: string };
-
-export type WorkbenchData = {
-  snapshot: MarketSnapshot;
-  source: MarketDataSource;
-};
-
-const EMPTY_SNAPSHOT: MarketSnapshot = {
-  days: [],
-  limitUpByDay: {},
-  limitDownByDay: {},
-  extraQuotesByDay: {},
-  themeBoards: {},
-};
-
-/** 工作台数据入口：同花顺真实数据；接口不可用时返回错误态，不做本地模拟回退 */
-export async function getWorkbenchData(): Promise<WorkbenchData> {
-  try {
-    const snapshot = await getLiveSnapshot();
-    return {
-      snapshot,
-      source: {
-        kind: "live",
-        asOf: snapshot.days[snapshot.days.length - 1]?.date ?? "",
-      },
-    };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.warn("[fuyao] 同花顺数据加载失败：", message);
-    return {
-      snapshot: EMPTY_SNAPSHOT,
-      source: { kind: "error", error: message },
-    };
-  }
-}

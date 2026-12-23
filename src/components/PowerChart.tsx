@@ -100,7 +100,7 @@ function buildOption(data: PowerChartData, dark: boolean): EChartsCoreOption {
         line.points.map((point) => [point.date, point.value] as const)
       );
       return {
-        name: `${line.key} · ${line.name}`,
+        name: `${line.label} · ${line.name}`,
         type: "line" as const,
         smooth: 0.3,
         showSymbol: false,
@@ -188,7 +188,7 @@ export function PowerChart({ data, title, active = true, hint }: Props) {
                   className="h-1.5 w-1.5 shrink-0 rounded-full"
                   style={{ background: PALETTE[index % PALETTE.length] }}
                 />
-                <span className="text-ink">{line.key}</span>
+                <span className="text-ink">{line.label}</span>
                 <span>{line.name}</span>
                 <span
                   className={

@@ -1,11 +1,14 @@
 import "server-only";
 import { cache } from "react";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
 import {
   isDevAuthBypassEnabled,
   isSupabaseConfigured,
 } from "@/lib/supabase/config";
 import { boardRowId } from "@/lib/board-label";
+import { createMergeGroupKey, type BoardMergeGroup } from "@/lib/board-merge";
+import { parseLimitUpBoardStyle } from "@/lib/limit-up-style";
 import type {
   BoardRecord,
   BoardRegistry,
@@ -31,6 +34,8 @@ export type BoardPageData = {
   autoMarks: Record<string, Recognition>;
   /** 当前登录用户 id；DEV_SKIP_AUTH / 未登录时为 null（标记只读） */
   marksUserId: string | null;
+  /** 当前用户的板块合并组（只影响本人视图；未登录时为空，页面改用 localStorage） */
+  merges: BoardMergeGroup[];
 };
 
 const EMPTY: BoardPageData = {
@@ -40,6 +45,7 @@ const EMPTY: BoardPageData = {
   initialMarks: {},
   autoMarks: {},
   marksUserId: null,
+  merges: [],
 };
 
 type BoardRegistryRow = {
@@ -72,15 +78,25 @@ type StockDailyPriceRow = {
   prev_price: number | null;
   price_change: number | null;
   price_change_ratio_pct: number | null;
-  volume: number | null;
-  turnover: number | null;
   adjust: string | null;
+  continue_day_cnt: number | null;
+  limit_up_style: string | null;
+  limit_up_time: string | null;
+  open_times: number | null;
+  seal_money: number | null;
+  max_seal_money: number | null;
 };
 
 type MarkRow = {
   board_key: string;
   thscode: string;
   mark: Recognition;
+};
+
+type MergeRow = {
+  group_key: string;
+  name: string;
+  board_keys: string[] | null;
 };
 
 function num(value: unknown, fallback = 0): number {
@@ -103,13 +119,27 @@ function rowToPrice(row: StockDailyPriceRow): StockDailyPrice {
     prevPrice: num(row.prev_price),
     priceChange: num(row.price_change),
     priceChangeRatioPct: num(row.price_change_ratio_pct),
-    volume: num(row.volume),
-    turnover: num(row.turnover),
+    volume: 0,
+    turnover: 0,
     adjust,
+    continueDayCnt: row.continue_day_cnt,
+    limitUpStyle: parseLimitUpBoardStyle(row.limit_up_style),
+    limitUpTime: row.limit_up_time,
+    openTimes: row.open_times,
+    sealMoney: row.seal_money === null ? null : num(row.seal_money),
+    maxSealMoney: row.max_seal_money === null ? null : num(row.max_seal_money),
   };
 }
 
 const PAGE_SIZE = 1000;
+/** 行情取数窗口：覆盖 66 个交易日展示窗口，并额外预热连板数/活口 */
+const PRICE_WINDOW_DAYS = 120;
+
+function shiftDate(date: string, offsetDays: number): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) + offsetDays * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+}
 
 /**
  * 分页读取全量结果（Supabase/PostgREST 单次最多返回 1000 行）。
@@ -150,110 +180,153 @@ async function safeQuery<T>(
   }
 }
 
-export const loadBoardPageData = cache(
-  async (datesKey: string): Promise<BoardPageData> => {
-    if (!isSupabaseConfigured()) return EMPTY;
-
-    let supabase: Awaited<ReturnType<typeof createClient>>;
-    try {
-      supabase = await createClient();
-    } catch (error) {
-      console.warn(
-        "[boards/queries] 创建 Supabase 服务端客户端失败：",
-        error instanceof Error ? error.message : error
-      );
-      return EMPTY;
-    }
-
-    const dates = datesKey ? datesKey.split(",") : [];
-
-    // 用户会话与其他表查询并行，避免串行等待
-    const userIdPromise: Promise<string | null> = isDevAuthBypassEnabled()
-      ? Promise.resolve(null)
-      : supabase.auth
-          .getUser()
-          .then(({ data }) => data.user?.id ?? null)
-          .catch(() => null);
-
-    const registryRowsPromise = safeQuery<BoardRegistryRow>(
-      "board_registry",
-      (from, to, withCount) =>
-        supabase
-          .from("board_registry")
-          .select(
-            "board_key, name, start_date, end_date, grouped_dates, created_at, updated_at",
-            withCount ? { count: "exact" } : undefined
-          )
-          .order("board_key", { ascending: true })
-          .range(from, to)
-          .then((res) => ({
-            data: res.data as BoardRegistryRow[] | null,
-            error: res.error,
-            count: res.count,
-          }))
+/** 最新已入库交易日（行情表为空时返回 null） */
+async function fetchLatestTradeDate(
+  supabase: Awaited<ReturnType<typeof createClient>>
+): Promise<string | null> {
+  try {
+    const { data, error } = await supabase
+      .from("stock_daily_prices")
+      .select("trade_date")
+      .order("trade_date", { ascending: false })
+      .limit(1);
+    if (error) throw error;
+    const row = (data ?? [])[0] as { trade_date?: string } | undefined;
+    return row?.trade_date ?? null;
+  } catch (error) {
+    console.warn(
+      "[boards/queries] 查询最新交易日失败：",
+      error instanceof Error ? error.message : error
     );
-    const boardStocksPromise = safeQuery<BoardStockRow>(
-      "board_stocks",
-      (from, to, withCount) =>
-        supabase
-          .from("board_stocks")
-          .select(
-            "board_key, thscode, name, ticker, joined_date",
-            withCount ? { count: "exact" } : undefined
-          )
-          .order("board_key", { ascending: true })
-          .order("thscode", { ascending: true })
-          .range(from, to)
-          .then((res) => ({
-            data: res.data as BoardStockRow[] | null,
-            error: res.error,
-            count: res.count,
-          }))
+    return null;
+  }
+}
+
+export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
+  if (!isSupabaseConfigured()) return EMPTY;
+
+  let supabase: Awaited<ReturnType<typeof createClient>>;
+  try {
+    // 本地跳过鉴权（DEV_SKIP_AUTH）时没有登录会话，RLS 只对 authenticated 放行，
+    // 因此开发环境改用 service_role 读取，保证页面能看到真实数据；生产环境不会走到这里。
+    const devClient = isDevAuthBypassEnabled() ? createAdminClient() : null;
+    supabase = devClient ?? (await createClient());
+  } catch (error) {
+    console.warn(
+      "[boards/queries] 创建 Supabase 服务端客户端失败：",
+      error instanceof Error ? error.message : error
     );
-    const autoMarksPromise = safeQuery<MarkRow>("board_auto_marks", (from, to, withCount) =>
+    return EMPTY;
+  }
+
+  // 用户会话与其他表查询并行，避免串行等待
+  const userIdPromise: Promise<string | null> = isDevAuthBypassEnabled()
+    ? Promise.resolve(null)
+    : supabase.auth
+        .getUser()
+        .then(({ data }) => data.user?.id ?? null)
+        .catch(() => null);
+
+  const latestTradeDatePromise = fetchLatestTradeDate(supabase);
+
+  const registryRowsPromise = safeQuery<BoardRegistryRow>(
+    "board_registry",
+    (from, to, withCount) =>
       supabase
-        .from("board_auto_marks")
-        .select("board_key, thscode, mark", withCount ? { count: "exact" } : undefined)
+        .from("board_registry")
+        .select(
+          "board_key, name, start_date, end_date, grouped_dates, created_at, updated_at",
+          withCount ? { count: "exact" } : undefined
+        )
+        .order("board_key", { ascending: true })
+        .range(from, to)
+        .then((res) => ({
+          data: res.data as BoardRegistryRow[] | null,
+          error: res.error,
+          count: res.count,
+        }))
+  );
+  const boardStocksPromise = safeQuery<BoardStockRow>(
+    "board_stocks",
+    (from, to, withCount) =>
+      supabase
+        .from("board_stocks")
+        .select(
+          "board_key, thscode, name, ticker, joined_date",
+          withCount ? { count: "exact" } : undefined
+        )
         .order("board_key", { ascending: true })
         .order("thscode", { ascending: true })
         .range(from, to)
         .then((res) => ({
-          data: res.data as MarkRow[] | null,
+          data: res.data as BoardStockRow[] | null,
           error: res.error,
           count: res.count,
         }))
-    );
-    const userMarksPromise: Promise<MarkRow[]> = userIdPromise.then((userId) =>
-      userId
-        ? safeQuery<MarkRow>("board_user_marks", (from, to, withCount) =>
-            supabase
-              .from("board_user_marks")
-              .select("board_key, thscode, mark", withCount ? { count: "exact" } : undefined)
-              .eq("user_id", userId)
-              .order("board_key", { ascending: true })
-              .order("thscode", { ascending: true })
-              .range(from, to)
-              .then((res) => ({
-                data: res.data as MarkRow[] | null,
-                error: res.error,
-                count: res.count,
-              }))
-          )
-        : []
-    );
-    const priceRowsPromise: Promise<StockDailyPriceRow[]> =
-      dates.length > 0
+  );
+  const autoMarksPromise = safeQuery<MarkRow>("board_auto_marks", (from, to, withCount) =>
+    supabase
+      .from("board_auto_marks")
+      .select("board_key, thscode, mark", withCount ? { count: "exact" } : undefined)
+      .order("board_key", { ascending: true })
+      .order("thscode", { ascending: true })
+      .range(from, to)
+      .then((res) => ({
+        data: res.data as MarkRow[] | null,
+        error: res.error,
+        count: res.count,
+      }))
+  );
+  const userMarksPromise: Promise<MarkRow[]> = userIdPromise.then((userId) =>
+    userId
+      ? safeQuery<MarkRow>("board_user_marks", (from, to, withCount) =>
+          supabase
+            .from("board_user_marks")
+            .select("board_key, thscode, mark", withCount ? { count: "exact" } : undefined)
+            .eq("user_id", userId)
+            .order("board_key", { ascending: true })
+            .order("thscode", { ascending: true })
+            .range(from, to)
+            .then((res) => ({
+              data: res.data as MarkRow[] | null,
+              error: res.error,
+              count: res.count,
+            }))
+        )
+      : []
+  );
+  const userMergesPromise: Promise<MergeRow[]> = userIdPromise.then((userId) =>
+    userId
+      ? safeQuery<MergeRow>("user_board_merges", (from, to, withCount) =>
+          supabase
+            .from("user_board_merges")
+            .select("group_key, name, board_keys", withCount ? { count: "exact" } : undefined)
+            .eq("user_id", userId)
+            .order("group_key", { ascending: true })
+            .range(from, to)
+            .then((res) => ({
+              data: res.data as MergeRow[] | null,
+              error: res.error,
+              count: res.count,
+            }))
+        )
+      : []
+  );
+  // 近 PRICE_WINDOW_DAYS 天行情：够回算连板数与涨停形态（需要 OHLC）
+  const priceRowsPromise: Promise<StockDailyPriceRow[]> = latestTradeDatePromise.then(
+    (latestDate) =>
+      latestDate
         ? safeQuery<StockDailyPriceRow>(
             "stock_daily_prices",
             (from, to, withCount) =>
               supabase
                 .from("stock_daily_prices")
                 .select(
-                  // 页面网格/生命周期仅需收盘价与涨跌幅，减少大表传输量
-                  "thscode, trade_date, close_price, prev_price, price_change_ratio_pct",
+                  "thscode, trade_date, date_ms, ticker, open_price, high_price, low_price, close_price, prev_price, price_change, price_change_ratio_pct, adjust, continue_day_cnt, limit_up_style, limit_up_time, open_times, seal_money, max_seal_money",
                   withCount ? { count: "exact" } : undefined
                 )
-                .in("trade_date", dates)
+                .gte("trade_date", shiftDate(latestDate, -PRICE_WINDOW_DAYS))
+                .lte("trade_date", latestDate)
                 .order("trade_date", { ascending: true })
                 .order("thscode", { ascending: true })
                 .range(from, to)
@@ -263,67 +336,81 @@ export const loadBoardPageData = cache(
                   count: res.count,
                 }))
           )
-        : Promise.resolve<StockDailyPriceRow[]>([]);
+        : Promise.resolve<StockDailyPriceRow[]>([])
+  );
 
-    const [registryRows, stockRows, autoRows, userRows, priceRows, userId] =
-      await Promise.all([
-        registryRowsPromise,
-        boardStocksPromise,
-        autoMarksPromise,
-        userMarksPromise,
-        priceRowsPromise,
-        userIdPromise,
-      ]);
+  const [registryRows, stockRows, autoRows, userRows, mergeRows, priceRows, userId] =
+    await Promise.all([
+      registryRowsPromise,
+      boardStocksPromise,
+      autoMarksPromise,
+      userMarksPromise,
+      userMergesPromise,
+      priceRowsPromise,
+      userIdPromise,
+    ]);
 
-    const registry: BoardRegistry = {};
-    for (const row of registryRows) {
-      const record: BoardRecord = {
-        boardKey: row.board_key,
-        name: row.name,
-        startDate: row.start_date,
-        endDate: row.end_date,
-        groupedDates: Array.isArray(row.grouped_dates) ? row.grouped_dates : [],
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-      };
-      registry[record.boardKey] = record;
-    }
-
-    const boardStocks: BoardStockRecord[] = stockRows.map((row) => ({
+  const registry: BoardRegistry = {};
+  for (const row of registryRows) {
+    const record: BoardRecord = {
       boardKey: row.board_key,
-      thscode: row.thscode,
       name: row.name,
-      ticker: row.ticker ?? row.thscode.split(".")[0],
-      joinedDate: row.joined_date,
-    }));
-
-    const stockPricesByDay: Record<string, Record<string, StockDailyPrice>> = {};
-    for (const row of priceRows) {
-      const price = rowToPrice(row);
-      if (!stockPricesByDay[price.tradeDate]) stockPricesByDay[price.tradeDate] = {};
-      stockPricesByDay[price.tradeDate][price.thscode] = price;
-    }
-
-    const autoMarks: Record<string, Recognition> = {};
-    for (const row of autoRows) {
-      autoMarks[boardRowId(row.board_key, row.thscode)] = row.mark;
-    }
-    const userMarks: Record<string, Recognition> = {};
-    for (const row of userRows) {
-      userMarks[boardRowId(row.board_key, row.thscode)] = row.mark;
-    }
-    const initialMarks: Record<string, Recognition> = {
-      ...autoMarks,
-      ...userMarks,
+      startDate: row.start_date,
+      endDate: row.end_date,
+      groupedDates: Array.isArray(row.grouped_dates) ? row.grouped_dates : [],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
     };
-
-    return {
-      registry,
-      boardStocks,
-      stockPricesByDay,
-      initialMarks,
-      autoMarks,
-      marksUserId: userId,
-    };
+    registry[record.boardKey] = record;
   }
-);
+
+  const boardStocks: BoardStockRecord[] = stockRows.map((row) => ({
+    boardKey: row.board_key,
+    thscode: row.thscode,
+    name: row.name,
+    ticker: row.ticker ?? row.thscode.split(".")[0],
+    joinedDate: row.joined_date,
+  }));
+
+  const stockPricesByDay: Record<string, Record<string, StockDailyPrice>> = {};
+  for (const row of priceRows) {
+    const price = rowToPrice(row);
+    if (!stockPricesByDay[price.tradeDate]) stockPricesByDay[price.tradeDate] = {};
+    stockPricesByDay[price.tradeDate][price.thscode] = price;
+  }
+
+  const autoMarks: Record<string, Recognition> = {};
+  for (const row of autoRows) {
+    autoMarks[boardRowId(row.board_key, row.thscode)] = row.mark;
+  }
+  const userMarks: Record<string, Recognition> = {};
+  for (const row of userRows) {
+    userMarks[boardRowId(row.board_key, row.thscode)] = row.mark;
+  }
+  const initialMarks: Record<string, Recognition> = {
+    ...autoMarks,
+    ...userMarks,
+  };
+
+  const merges: BoardMergeGroup[] = mergeRows
+    .map((row) => {
+      const boardKeys = (row.board_keys ?? []).filter((key) => registry[key]);
+      if (boardKeys.length < 2) return null;
+      return {
+        groupKey: row.group_key || createMergeGroupKey(boardKeys),
+        name: row.name,
+        boardKeys,
+      } satisfies BoardMergeGroup;
+    })
+    .filter((item): item is BoardMergeGroup => item !== null);
+
+  return {
+    registry,
+    boardStocks,
+    stockPricesByDay,
+    initialMarks,
+    autoMarks,
+    marksUserId: userId,
+    merges,
+  };
+});

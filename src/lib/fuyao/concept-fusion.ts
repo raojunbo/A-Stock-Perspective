@@ -127,7 +127,7 @@ export type BoardDailyStat = {
  * 家数/最高板持平：前一日分歧 → 发酵（修复），否则沿用前一日阶段。
  * 注：炸板池无涨停原因字段，brokeCount 恒 0、封板率恒 1（数据源限制），分歧仅由家数/最高板驱动。
  */
-function computeBoardStage(
+export function computeBoardStage(
   stat: BoardDailyStat,
   prev: BoardDailyStat | undefined,
   state: { divergenceStreak: number; prevStage?: ThemeStageLabel }

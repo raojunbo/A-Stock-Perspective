@@ -29,6 +29,8 @@ export type LimitUpPoolItem = {
   limit_up_board_style?: LimitUpBoardStyle;
   /** 当日曾触及跌停区后再封板 → 地天板 */
   intraday_limit_down?: boolean;
+  /** 由每日行情（OHLC）推导的涨停，无分时数据（无涨停时间） */
+  price_derived?: boolean;
 };
 
 export type LimitDownPoolItem = {
@@ -124,6 +126,13 @@ export type StockDailyPrice = {
   volume: number;
   turnover: number;
   adjust: "none" | "forward" | "backward";
+  /** 涨停日派生字段（盘后作业写入；非涨停日为 null） */
+  continueDayCnt?: number | null;
+  limitUpStyle?: LimitUpBoardStyle | null;
+  limitUpTime?: string | null;
+  openTimes?: number | null;
+  sealMoney?: number | null;
+  maxSealMoney?: number | null;
 };
 
 /** 板块汇总信息，来自概念融合结果（板块 = 涨停原因分词实例） */

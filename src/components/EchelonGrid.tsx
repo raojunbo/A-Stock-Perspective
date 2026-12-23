@@ -9,6 +9,7 @@ import type {
   Recognition,
 } from "@/lib/types";
 import { cellColorClass, type CellColorClass } from "@/lib/echelon";
+import { isMergeBoardKey, mergeGroupKeyOf, type BoardMergeGroup } from "@/lib/board-merge";
 import { LIMIT_UP_STYLE_DESCRIPTIONS } from "@/lib/limit-up-style";
 import { buildPowerChart } from "@/lib/power-chart";
 import type { ThemeLifecycle, ThemeStageLabel } from "@/lib/theme-lifecycle";
@@ -161,6 +162,8 @@ type Props = {
   autoMarks?: Record<string, Recognition>;
   /** 当前登录用户 id；无用户时降级为本地 localStorage */
   marksUserId?: string | null;
+  /** 当前用户的板块合并组：用于在板块标题上标注合并来源 */
+  merges?: BoardMergeGroup[];
 };
 
 export function EchelonGrid({
@@ -174,8 +177,14 @@ export function EchelonGrid({
   initialMarks,
   autoMarks,
   marksUserId,
+  merges,
 }: Props) {
   const { days, rows } = data;
+  const mergeByGroupKey = useMemo(() => {
+    const map = new Map<string, BoardMergeGroup>();
+    for (const group of merges ?? []) map.set(group.groupKey, group);
+    return map;
+  }, [merges]);
   const lifecycleMap = useMemo(() => {
     const map = new Map<string, ThemeLifecycle>();
     for (const lc of themeLifecycles) {
@@ -318,10 +327,14 @@ export function EchelonGrid({
   const metaForGroup = (groupKey: string): BoardMetaSummary | undefined =>
     boardMeta?.[groupKey];
 
-  const powerData = useMemo(
-    () => buildPowerChart({ groups: sortedGroups, days, recognition }),
-    [sortedGroups, days, recognition]
-  );
+  const powerData = useMemo(() => {
+    const labels: Record<string, string> = {};
+    for (const group of sortedGroups) {
+      const meta = boardMeta?.[group.key];
+      labels[group.key] = meta ? formatBoardLabel(meta) : group.key;
+    }
+    return buildPowerChart({ groups: sortedGroups, days, recognition, labels });
+  }, [sortedGroups, days, recognition, boardMeta]);
 
   const expandAll = () => setCollapsed(new Set());
   const collapseAll = () => setCollapsed(new Set(sortedGroups.map((g) => g.key)));
@@ -648,46 +661,66 @@ export function EchelonGrid({
             const isCollapsed = collapsed.has(group.key);
             const meta = metaForGroup(group.key);
             const lc = lifecycleMap.get(group.key);
+            const boardName = meta?.name ?? group.key;
+            const startDate = meta?.startDate ?? lc?.startDate;
+            const mergeGroup = isMergeBoardKey(group.key)
+              ? mergeByGroupKey.get(mergeGroupKeyOf(group.key))
+              : undefined;
             return (
               <section key={group.key} className="border-b border-line/80">
                 <button
                   type="button"
                   onClick={() => toggleTheme(group.key)}
-                  className="flex h-10 w-full items-center gap-2 overflow-hidden bg-surface/90 px-2 text-left hover:bg-line/80"
+                  className="flex h-10 w-full flex-col justify-center gap-0.5 overflow-hidden bg-surface/90 px-2 text-left hover:bg-line/80"
                 >
-                  <span className="shrink-0 text-xs text-inkMuted" aria-hidden>
-                    {isCollapsed ? "▶" : "▼"}
-                  </span>
-                  <span
-                    className="min-w-0 flex-1 truncate text-sm font-semibold text-amber-800 dark:text-accent"
-                    title={meta ? formatBoardLabel(meta) : group.key}
-                  >
-                    {meta ? formatBoardLabel(meta) : group.key}
-                  </span>
-                  {lc?.status === "ended" ? (
+                  <span className="flex w-full min-w-0 items-center gap-1.5">
+                    <span className="shrink-0 text-xs text-inkMuted" aria-hidden>
+                      {isCollapsed ? "▶" : "▼"}
+                    </span>
                     <span
-                      className="shrink-0 whitespace-nowrap rounded bg-line px-1.5 py-0.5 text-[10px] text-inkMuted"
+                      className="min-w-0 flex-1 truncate text-sm font-semibold text-amber-800 dark:text-accent"
                       title={
-                        lc.leaderAtEnd
-                          ? `高标 ${lc.leaderAtEnd.name} 峰值 ${lc.leaderAtEnd.peakPrice.toFixed(2)} → ${lc.leaderAtEnd.lastPrice.toFixed(2)}`
-                          : undefined
+                        mergeGroup
+                          ? `${formatBoardLabel(meta)}｜合并自：${mergeGroup.boardKeys.join("、")}`
+                          : meta
+                            ? formatBoardLabel(meta)
+                            : group.key
                       }
                     >
-                      已结束
+                      {boardName}
+                    </span>
+                    {lc?.status === "ended" ? (
+                      <span
+                        className="shrink-0 whitespace-nowrap rounded bg-line px-1 py-0.5 text-[10px] text-inkMuted"
+                        title={
+                          lc.leaderAtEnd
+                            ? `高标 ${lc.leaderAtEnd.name} 峰值 ${lc.leaderAtEnd.peakPrice.toFixed(2)} → ${lc.leaderAtEnd.lastPrice.toFixed(2)}`
+                            : undefined
+                        }
+                      >
+                        已结束
+                      </span>
+                    ) : null}
+                    {meta ? (
+                      <span
+                        className="shrink-0 whitespace-nowrap text-[11px] font-medium text-inkMuted"
+                        title={`今日涨停 ${meta.latestCount} 家 · 最高 ${meta.latestMaxBoard} 板 · 活口 ${meta.latestAliveCount} · 封板率 ${Math.round(meta.latestSealRate * 100)}% · 跟踪 ${group.rows.length} 只`}
+                      >
+                        今日 {meta.latestCount}
+                      </span>
+                    ) : (
+                      <span className="shrink-0 whitespace-nowrap text-[11px] text-inkMuted">
+                        {group.rows.length}
+                      </span>
+                    )}
+                  </span>
+                  {startDate || mergeGroup ? (
+                    <span className="truncate pl-4 text-[10px] leading-3 text-inkDim">
+                      {mergeGroup ? `合并 ${mergeGroup.boardKeys.length} 个板块` : ""}
+                      {mergeGroup && startDate ? " · " : ""}
+                      {startDate ? `创建于 ${startDate}` : ""}
                     </span>
                   ) : null}
-                  {meta ? (
-                    <span
-                      className="shrink-0 whitespace-nowrap text-[11px] font-medium text-inkMuted"
-                      title={`今日涨停 ${meta.latestCount} 家 · 最高 ${meta.latestMaxBoard} 板 · 活口 ${meta.latestAliveCount} · 封板率 ${Math.round(meta.latestSealRate * 100)}% · 跟踪 ${group.rows.length} 只`}
-                    >
-                      今日 {meta.latestCount}
-                    </span>
-                  ) : (
-                    <span className="shrink-0 whitespace-nowrap text-[11px] text-inkMuted">
-                      {group.rows.length}
-                    </span>
-                  )}
                 </button>
                 {!isCollapsed
                   ? group.rows.map((row, indexInGroup) => {

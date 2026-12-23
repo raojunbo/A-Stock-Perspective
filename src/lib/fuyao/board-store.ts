@@ -1,4 +1,5 @@
 import { createAdminClient } from "@/lib/supabase/admin";
+import { parseLimitUpBoardStyle } from "@/lib/limit-up-style";
 import type {
   BoardRecord,
   BoardRegistry,
@@ -11,7 +12,7 @@ import type {
  * 板块库持久化（Supabase，仅服务端 service_role 读写）：
  * - board_registry：板块实例（全局共享）
  * - board_stocks：板块跟踪股票池（只增不删）
- * - stock_daily_prices：跟踪股票每日行情（按股票去重）
+ * - stock_daily_prices：跟踪股票每日行情（按股票去重；涨停日附连板数/形态/涨停时间/开板次数/封单额）
  * 任何失败只 console.warn，不阻断融合产物生成。
  */
 
@@ -42,6 +43,12 @@ type StockDailyPriceRow = {
   volume: number | null;
   turnover: number | null;
   adjust: string | null;
+  continue_day_cnt: number | null;
+  limit_up_style: string | null;
+  limit_up_time: string | null;
+  open_times: number | null;
+  seal_money: number | null;
+  max_seal_money: number | null;
 };
 
 function num(value: unknown, fallback = 0): number {
@@ -79,6 +86,12 @@ function rowToPrice(row: StockDailyPriceRow): StockDailyPrice {
     volume: num(row.volume),
     turnover: num(row.turnover),
     adjust,
+    continueDayCnt: row.continue_day_cnt,
+    limitUpStyle: parseLimitUpBoardStyle(row.limit_up_style),
+    limitUpTime: row.limit_up_time,
+    openTimes: row.open_times,
+    sealMoney: row.seal_money === null ? null : num(row.seal_money),
+    maxSealMoney: row.max_seal_money === null ? null : num(row.max_seal_money),
   };
 }
 
@@ -164,7 +177,7 @@ export async function writeBoardStocks(stocks: BoardStockRecord[]): Promise<void
 }
 
 const PRICE_SELECT =
-  "thscode, trade_date, date_ms, ticker, open_price, high_price, low_price, close_price, prev_price, price_change, price_change_ratio_pct, volume, turnover, adjust";
+  "thscode, trade_date, date_ms, ticker, open_price, high_price, low_price, close_price, prev_price, price_change, price_change_ratio_pct, volume, turnover, adjust, continue_day_cnt, limit_up_style, limit_up_time, open_times, seal_money, max_seal_money";
 const PAGE_SIZE = 1000;
 
 /** 读取窗口内每日行情：date -> thscode -> StockDailyPrice（分页读取，避免默认 1000 行上限截断） */
@@ -234,6 +247,12 @@ export async function writeStockDailyPrices(prices: StockDailyPrice[]): Promise<
         volume: price.volume,
         turnover: price.turnover,
         adjust: price.adjust,
+        continue_day_cnt: price.continueDayCnt ?? null,
+        limit_up_style: price.limitUpStyle ?? null,
+        limit_up_time: price.limitUpTime ?? null,
+        open_times: price.openTimes ?? null,
+        seal_money: price.sealMoney ?? null,
+        max_seal_money: price.maxSealMoney ?? null,
         updated_at: now,
       }));
       const { error } = await client

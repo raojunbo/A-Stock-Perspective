@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { EchelonGrid } from "@/components/EchelonGrid";
+import { BoardMergeDialog, type MergeCandidate } from "@/components/BoardMergeDialog";
 import { buildEchelonGrid } from "@/lib/echelon";
 import {
   DEFAULT_TIME_RANGE_ID,
@@ -12,6 +13,17 @@ import {
   type TimeRangePresetId,
 } from "@/lib/date-range";
 import { formatBoardLabel } from "@/lib/board-label";
+import {
+  applyBoardMerges,
+  createMergeGroupKey,
+  MERGE_STORAGE_KEY,
+  normalizeMergeGroups,
+  remapRecognition,
+  type BoardMergeGroup,
+} from "@/lib/board-merge";
+import { buildSnapshotFromBoardData } from "@/lib/board-snapshot";
+import { createClient } from "@/lib/supabase/client";
+import { isSupabaseConfigured } from "@/lib/supabase/config";
 import {
   buildThemeStageMap,
   computeThemeLifecycles,
@@ -37,6 +49,8 @@ type Props = {
   initialMarks?: Record<string, Recognition>;
   autoMarks?: Record<string, Recognition>;
   marksUserId?: string | null;
+  /** 当前用户的板块合并组（登录用户来自库，未登录来自 localStorage） */
+  initialMerges?: BoardMergeGroup[];
 };
 
 type FilterMode = "all" | "recognition" | "branch";
@@ -73,24 +87,155 @@ export function EchelonWorkbench({
   initialMarks,
   autoMarks,
   marksUserId,
+  initialMerges,
 }: Props) {
   const [presetId, setPresetId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
   const [filter, setFilter] = useState<FilterMode>("all");
   const [heightFilter, setHeightFilter] = useState<HeightFilter>("all");
   const [showPower, setShowPower] = useState(false);
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [merges, setMerges] = useState<BoardMergeGroup[]>(() => initialMerges ?? []);
 
   useEffect(() => {
     setPresetId(loadTimeRangePreset());
     return subscribeTimeRangePreset(setPresetId);
   }, []);
 
+  /** 登录用户合并配置落库；未登录（含开发跳过鉴权）落 localStorage */
+  const canPersistMerges = Boolean(marksUserId && isSupabaseConfigured());
+
+  useEffect(() => {
+    if (canPersistMerges) return;
+    try {
+      const raw = window.localStorage.getItem(MERGE_STORAGE_KEY);
+      if (!raw) return;
+      const local = normalizeMergeGroups(JSON.parse(raw));
+      if (local.length > 0) setMerges(local);
+    } catch {
+      // 本地合并配置损坏时忽略
+    }
+  }, [canPersistMerges]);
+
+  useEffect(() => {
+    if (canPersistMerges) return;
+    try {
+      window.localStorage.setItem(MERGE_STORAGE_KEY, JSON.stringify(merges));
+    } catch {
+      // 隐私模式等无法写入时忽略
+    }
+  }, [merges, canPersistMerges]);
+
+  const saveMerge = useCallback(
+    (input: { name: string; boardKeys: string[] }) => {
+      const boardKeys = [...new Set(input.boardKeys)];
+      if (boardKeys.length < 2) return;
+      const groupKey = createMergeGroupKey(boardKeys);
+      const earliest = Object.values(boardRegistry ?? {})
+        .filter((record) => boardKeys.includes(record.boardKey))
+        .sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
+      const group: BoardMergeGroup = {
+        groupKey,
+        name: input.name.trim() || earliest?.name || boardKeys[0],
+        boardKeys,
+      };
+      setMerges((prev) => [
+        ...prev.filter((item) => item.groupKey !== groupKey),
+        group,
+      ]);
+      setMergeOpen(false);
+
+      if (!canPersistMerges || !marksUserId) return;
+      try {
+        const supabase = createClient();
+        void supabase
+          .from("user_board_merges")
+          .upsert(
+            {
+              user_id: marksUserId,
+              group_key: groupKey,
+              name: group.name,
+              board_keys: boardKeys,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "user_id,group_key" }
+          )
+          .then(({ error }) => {
+            if (error) console.warn("[merges] 保存板块合并失败：", error.message);
+          });
+      } catch (error) {
+        console.warn(
+          "[merges] 板块合并写入异常：",
+          error instanceof Error ? error.message : error
+        );
+      }
+    },
+    [boardRegistry, canPersistMerges, marksUserId]
+  );
+
+  const deleteMerge = useCallback(
+    (groupKey: string) => {
+      setMerges((prev) => prev.filter((item) => item.groupKey !== groupKey));
+      if (!canPersistMerges || !marksUserId) return;
+      try {
+        const supabase = createClient();
+        void supabase
+          .from("user_board_merges")
+          .delete()
+          .eq("user_id", marksUserId)
+          .eq("group_key", groupKey)
+          .then(({ error }) => {
+            if (error) console.warn("[merges] 解除板块合并失败：", error.message);
+          });
+      } catch (error) {
+        console.warn(
+          "[merges] 解除合并异常：",
+          error instanceof Error ? error.message : error
+        );
+      }
+    },
+    [canPersistMerges, marksUserId]
+  );
+
+  /** 合并 = 纯视图变换：合成虚拟板块后按同一口径重算，网格/排序/周期图天然一致 */
+  const merged = useMemo(
+    () =>
+      applyBoardMerges({
+        registry: boardRegistry ?? {},
+        boardStocks: boardStocks ?? [],
+        merges,
+      }),
+    [boardRegistry, boardStocks, merges]
+  );
+  const hasMerge = merged.merges.length > 0;
+
+  const viewSnapshot = useMemo(() => {
+    if (!hasMerge) return snapshot;
+    const next = buildSnapshotFromBoardData({
+      registry: merged.registry,
+      boardStocks: merged.boardStocks,
+      stockPricesByDay: stockPricesByDay ?? {},
+    });
+    return next.days.length > 0 ? next : snapshot;
+  }, [hasMerge, merged, snapshot, stockPricesByDay]);
+
+  const viewRegistry = hasMerge ? merged.registry : boardRegistry;
+  const viewStocks = hasMerge ? merged.boardStocks : boardStocks;
+  const viewMarks = useMemo(
+    () => (hasMerge ? remapRecognition(initialMarks, merged.aliasByBoardKey) : initialMarks),
+    [hasMerge, initialMarks, merged]
+  );
+  const viewAutoMarks = useMemo(
+    () => (hasMerge ? remapRecognition(autoMarks, merged.aliasByBoardKey) : autoMarks),
+    [hasMerge, autoMarks, merged]
+  );
+
   const visibleDays = useMemo(
-    () => filterTradingDays(snapshot.days, presetId),
-    [snapshot.days, presetId]
+    () => filterTradingDays(viewSnapshot.days, presetId),
+    [viewSnapshot.days, presetId]
   );
 
   const lifecycles = useMemo<ThemeLifecycle[]>(() => {
-    const registryRecords = Object.values(boardRegistry ?? {});
+    const registryRecords = Object.values(viewRegistry ?? {});
     if (registryRecords.length > 0) {
       return registryRecords
         .map((record) => ({
@@ -101,32 +246,32 @@ export function EchelonWorkbench({
         }))
         .sort((a, b) => a.startDate.localeCompare(b.startDate));
     }
-    return computeThemeLifecycles(snapshot);
-  }, [boardRegistry, snapshot]);
+    return computeThemeLifecycles(viewSnapshot);
+  }, [viewRegistry, viewSnapshot]);
   /** 阶段优先用融合产物（数据驱动），缺失时回退按跟踪天数的映射 */
   const themeStages = useMemo<Map<string, Map<string, ThemeStageLabel>>>(() => {
-    if (snapshot.boardStages) {
+    if (viewSnapshot.boardStages) {
       const result = new Map<string, Map<string, ThemeStageLabel>>();
-      for (const [board, byDate] of Object.entries(snapshot.boardStages)) {
+      for (const [board, byDate] of Object.entries(viewSnapshot.boardStages)) {
         result.set(board, new Map(Object.entries(byDate)));
       }
       return result;
     }
-    return buildThemeStageMap(lifecycles, snapshot.days);
-  }, [snapshot.boardStages, lifecycles, snapshot.days]);
+    return buildThemeStageMap(lifecycles, viewSnapshot.days);
+  }, [viewSnapshot.boardStages, lifecycles, viewSnapshot.days]);
 
   const fullGrid = useMemo(
     () =>
       buildEchelonGrid({
-        days: snapshot.days,
-        limitUpByDay: snapshot.limitUpByDay,
-        limitDownByDay: snapshot.limitDownByDay,
-        extraQuotesByDay: snapshot.extraQuotesByDay,
-        boardStocks,
-        boardRegistry,
+        days: viewSnapshot.days,
+        limitUpByDay: viewSnapshot.limitUpByDay,
+        limitDownByDay: viewSnapshot.limitDownByDay,
+        extraQuotesByDay: viewSnapshot.extraQuotesByDay,
+        boardStocks: viewStocks,
+        boardRegistry: viewRegistry,
         stockPricesByDay,
       }),
-    [snapshot, boardStocks, boardRegistry, stockPricesByDay]
+    [viewSnapshot, viewStocks, viewRegistry, stockPricesByDay]
   );
 
   const activeTheme = theme;
@@ -135,14 +280,14 @@ export function EchelonWorkbench({
   const maxBoardByTheme = useMemo(() => {
     const map = new Map<string, number>();
     for (const day of visibleDays) {
-      for (const item of snapshot.limitUpByDay[day.date] ?? []) {
+      for (const item of viewSnapshot.limitUpByDay[day.date] ?? []) {
         const name = item.limit_up_reason?.trim() || "未分类";
         const cnt = item.continue_day_cnt;
         if (cnt > (map.get(name) ?? 0)) map.set(name, cnt);
       }
     }
     return map;
-  }, [snapshot.limitUpByDay, visibleDays]);
+  }, [viewSnapshot.limitUpByDay, visibleDays]);
 
   const gridData = useMemo(() => {
     const visibleSet = new Set(visibleDays.map((d) => d.date));
@@ -174,6 +319,28 @@ export function EchelonWorkbench({
     return { days: visibleDays, rows };
   }, [fullGrid, visibleDays, lifecycles, activeTheme, maxBoardByTheme, heightFilter]);
 
+  /** 板块展示名（分词 · 创建日期），合并弹窗与网格标注共用 */
+  const boardLabels = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const [key, record] of Object.entries(boardRegistry ?? {})) {
+      map[key] = formatBoardLabel(record) || record.name;
+    }
+    return map;
+  }, [boardRegistry]);
+
+  /** 可参与合并的板块：按原始板块排序展示，已合并的板块需先解除 */
+  const mergeCandidates = useMemo<MergeCandidate[]>(() => {
+    const mergedKeys = new Set(merges.flatMap((item) => item.boardKeys));
+    const order = snapshot.boardOrder ?? Object.keys(boardRegistry ?? {});
+    return order
+      .filter((key) => boardRegistry?.[key] && !mergedKeys.has(key))
+      .map((key) => ({
+        boardKey: key,
+        label: boardLabels[key] ?? key,
+        latestCount: snapshot.boardMeta?.[key]?.latestCount ?? 0,
+      }));
+  }, [merges, snapshot.boardOrder, snapshot.boardMeta, boardRegistry, boardLabels]);
+
   return (
     <div className="flex min-w-0 flex-col gap-2">
       {theme ? (
@@ -181,7 +348,7 @@ export function EchelonWorkbench({
           <p className="text-inkMuted">
             当前筛选板块：
             <span className="font-medium text-accent">
-              {formatBoardLabel(snapshot.boardMeta?.[theme]) || theme}
+              {formatBoardLabel(viewSnapshot.boardMeta?.[theme]) || theme}
             </span>
           </p>
           <div className="flex gap-4">
@@ -242,10 +409,23 @@ export function EchelonWorkbench({
             {showPower ? "隐藏" : "显示"}
             周期演变图
           </button>
+          <button
+            type="button"
+            onClick={() => setMergeOpen(true)}
+            aria-haspopup="dialog"
+            title="按自己的理解把多个板块合成一个：只影响本人视图，底层板块不变"
+            className={`rounded-md border px-2 py-1 text-[11px] leading-4 transition-colors ${
+              hasMerge
+                ? "border-accent/30 bg-accent/10 text-accent"
+                : "border-line text-inkMuted hover:text-ink"
+            }`}
+          >
+            合并板块{hasMerge ? `（${merges.length}）` : ""}
+          </button>
           <span className="text-[11px] text-inkDim" title="数据来源：同花顺扶摇">
-            同花顺 · {snapshot.days[snapshot.days.length - 1]?.date ?? ""}
+            同花顺 · {viewSnapshot.days[viewSnapshot.days.length - 1]?.date ?? ""}
           </span>
-          {snapshot.boardMeta ? (
+          {viewSnapshot.boardMeta ? (
             <span
               className="text-[11px] text-inkDim"
               title="涨停原因板块库：涨停原因拆词聚类至少 4 家成组后入册，按龙头回撤 50% 结束跟踪；同名实例按创建日期区分；成员入池后持续跟踪每日行情"
@@ -284,12 +464,12 @@ export function EchelonWorkbench({
           <p className="text-sm text-inkMuted">
             {activeTheme
               ? "当前时间范围内无该板块跟踪数据"
-              : snapshot.boardMeta
+              : viewSnapshot.boardMeta
                 ? "当前时间范围内没有板块库跟踪数据"
                 : "当前条件下没有符合条件的板块"}
           </p>
           <p className="mt-2 text-xs text-inkDim">
-            {snapshot.boardMeta ? (
+            {viewSnapshot.boardMeta ? (
               "涨停原因拆词聚类至少 4 家才成组入册；成员入池后持续跟踪每日行情，可按高度/标记筛选，可在分词台账查看每日拆词明细。"
             ) : (
               <>
@@ -304,18 +484,32 @@ export function EchelonWorkbench({
         </div>
       ) : (
         <EchelonGrid
+          // 合并组变化即视为换了一套视图：重建网格，让标记/折叠状态按合并后的 key 重新初始化
+          key={[...merged.merges.map((item) => item.groupKey)].sort().join(";") || "none"}
           data={gridData}
           themeLifecycles={lifecycles}
           themeStages={themeStages}
-          boardOrder={snapshot.boardOrder}
-          boardMeta={snapshot.boardMeta}
+          boardOrder={viewSnapshot.boardOrder}
+          boardMeta={viewSnapshot.boardMeta}
           filter={filter}
           showPower={showPower}
-          initialMarks={initialMarks}
-          autoMarks={autoMarks}
+          initialMarks={viewMarks}
+          autoMarks={viewAutoMarks}
           marksUserId={marksUserId}
+          merges={merges}
         />
       )}
+
+      {mergeOpen ? (
+        <BoardMergeDialog
+          merges={merges}
+          candidates={mergeCandidates}
+          boardLabels={boardLabels}
+          onClose={() => setMergeOpen(false)}
+          onSubmit={saveMerge}
+          onDelete={deleteMerge}
+        />
+      ) : null}
     </div>
   );
 }
