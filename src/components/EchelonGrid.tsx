@@ -19,7 +19,15 @@ import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 
 const COL_WIDTH = 112;
-const LABEL_WIDTH = 164;
+/** 左栏默认宽度；可拖动右边缘调整，范围见下 */
+const LABEL_WIDTH_DEFAULT = 164;
+const LABEL_WIDTH_MIN = 160;
+const LABEL_WIDTH_MAX = 200;
+const LABEL_WIDTH_STORAGE_KEY = "echelon-label-width-v1";
+
+function clampLabelWidth(width: number): number {
+  return Math.min(LABEL_WIDTH_MAX, Math.max(LABEL_WIDTH_MIN, Math.round(width)));
+}
 /** 分组数超过该阈值时默认全部折叠（真实数据板块较多） */
 const DEFAULT_COLLAPSE_GROUP_THRESHOLD = 40;
 /** 行数超过该阈值时默认全部折叠（TopN 官方成分多归属数据量大） */
@@ -35,6 +43,7 @@ const RECOGNITION_STAR_CLASS: Record<Recognition, string> = {
 };
 
 const RECOGNITION_STORAGE_KEY = "echelon-recognition-v1";
+const FAVORITES_STORAGE_KEY = "echelon-board-favorites-v1";
 
 function RecognitionStar({ recognition }: { recognition: Recognition }) {
   return (
@@ -48,6 +57,48 @@ function RecognitionStar({ recognition }: { recognition: Recognition }) {
       <title>{recognition}</title>
       <path d="M10 1.5l2.6 5.4 5.9.8-4.3 4.1 1.1 5.9-5.3-2.9-5.3 2.9 1.1-5.9L1.5 7.7l5.9-.8L10 1.5z" />
     </svg>
+  );
+}
+
+/** 板块标题上的特别关注星标：未关注灰色描边，已关注黄色实心 */
+function FollowStar({ followed }: { followed: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      className="h-3.5 w-3.5 shrink-0"
+      fill={followed ? "currentColor" : "none"}
+      stroke="currentColor"
+      strokeWidth={1.5}
+      aria-hidden
+    >
+      <path d="M10 1.5l2.6 5.4 5.9.8-4.3 4.1 1.1 5.9-5.3-2.9-5.3 2.9 1.1-5.9L1.5 7.7l5.9-.8L10 1.5z" />
+    </svg>
+  );
+}
+
+function LabelResizeHandle({
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+  onPointerCancel,
+}: {
+  onPointerDown: (event: React.PointerEvent<HTMLDivElement>) => void;
+  onPointerMove: (event: React.PointerEvent<HTMLDivElement>) => void;
+  onPointerUp: (event: React.PointerEvent<HTMLDivElement>) => void;
+  onPointerCancel: (event: React.PointerEvent<HTMLDivElement>) => void;
+}) {
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="拖动调整板块列宽度"
+      title="拖动调整宽度"
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerCancel}
+      className="absolute right-0 top-0 z-20 h-full w-1.5 translate-x-1/2 cursor-col-resize touch-none hover:bg-amber-500/40 active:bg-amber-500/60"
+    />
   );
 }
 
@@ -143,6 +194,21 @@ function DataRow({
   );
 }
 
+/**
+ * 是否特别关注：普通板块看自身；合并板块（merge: 开头的虚拟 key）的任一成员被关注即算关注。
+ * 关注记录只保存真实板块 key，调整合并成员后置顶仍然有效。
+ */
+function isFollowedBoard(
+  key: string,
+  followed: Set<string>,
+  mergeByGroupKey: Map<string, BoardMergeGroup>
+): boolean {
+  if (followed.has(key)) return true;
+  if (!isMergeBoardKey(key)) return false;
+  const members = mergeByGroupKey.get(mergeGroupKeyOf(key))?.boardKeys ?? [];
+  return members.some((member) => followed.has(member));
+}
+
 type Props = {
   data: EchelonGridData;
   themeLifecycles?: ThemeLifecycle[];
@@ -150,7 +216,7 @@ type Props = {
   themeStages?: Map<string, Map<string, ThemeStageLabel>>;
   /** 过滤维度：全部 / 有辨识度标记 / 仅总龙头与龙头 */
   filter?: "all" | "recognition" | "branch";
-  /** 融合产物：当日涨停原因聚类板块按家数降序，分组排序依据 */
+  /** 板块基础排序（按活跃度分档）的名次；左栏分组按创建日期排序，同创建日时用它兜底 */
   boardOrder?: string[];
   /** 融合产物：板块汇总（今日涨停家数 / 指标 tooltip） */
   boardMeta?: Record<string, BoardMetaSummary>;
@@ -164,6 +230,8 @@ type Props = {
   marksUserId?: string | null;
   /** 当前用户的板块合并组：用于在板块标题上标注合并来源 */
   merges?: BoardMergeGroup[];
+  /** 当前用户特别关注的板块 key（用于列表置顶）；无用户时降级为本地 localStorage */
+  initialFavorites?: string[];
 };
 
 export function EchelonGrid({
@@ -178,6 +246,7 @@ export function EchelonGrid({
   autoMarks,
   marksUserId,
   merges,
+  initialFavorites,
 }: Props) {
   const { days, rows } = data;
   const mergeByGroupKey = useMemo(() => {
@@ -288,6 +357,40 @@ export function EchelonGrid({
     }
   }, [recognition, canPersistRemote]);
 
+  // 特别关注：有行 / 有记录即已关注，只用于列表置顶
+  const [favorites, setFavorites] = useState<string[]>(() => initialFavorites ?? []);
+  const favoritesLoaded = useRef(false);
+
+  useEffect(() => {
+    if (canPersistRemote) {
+      favoritesLoaded.current = true;
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(FAVORITES_STORAGE_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setFavorites(parsed.filter((key): key is string => typeof key === "string" && key !== ""));
+        }
+      }
+    } catch {
+      // 本地关注记录损坏时忽略
+    }
+    favoritesLoaded.current = true;
+  }, [canPersistRemote]);
+
+  useEffect(() => {
+    if (!favoritesLoaded.current || canPersistRemote) return;
+    try {
+      window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites));
+    } catch {
+      // 隐私模式等无法写入时忽略
+    }
+  }, [favorites, canPersistRemote]);
+
+  const followedSet = useMemo(() => new Set(favorites), [favorites]);
+
   const groups = useMemo(() => {
     if (filter === "all") return themeGroups;
     const keep = (row: GridRow) => {
@@ -303,21 +406,31 @@ export function EchelonGrid({
       .filter((group) => group.rows.length > 0);
   }, [themeGroups, filter, recognition]);
 
-  /** 按当日涨停家数排名排序；无排名的排最后 */
+  /** 特别关注的板块置顶，其余按创建日期新的在前；创建日相同再看活跃度名次与名称 */
   const sortedGroups = useMemo(() => {
-    if (!boardOrder) return groups;
-    const rankByBoard = new Map(boardOrder.map((name, index) => [name, index] as const));
+    const byName = (a: { key: string }, b: { key: string }) =>
+      a.key.localeCompare(b.key, "zh-Hans-CN");
+    const startOf = (key: string) =>
+      boardMeta?.[key]?.startDate ?? lifecycleMap.get(key)?.startDate ?? "";
+    const rankByBoard = boardOrder
+      ? new Map(boardOrder.map((name, index) => [name, index] as const))
+      : null;
     return [...groups].sort((a, b) => {
-      const rankA = rankByBoard.get(a.key) ?? null;
-      const rankB = rankByBoard.get(b.key) ?? null;
-      if (rankA === null && rankB === null) {
-        return a.key.localeCompare(b.key, "zh-Hans-CN");
-      }
-      if (rankA === null) return 1;
-      if (rankB === null) return -1;
-      return rankA !== rankB ? rankA - rankB : a.key.localeCompare(b.key, "zh-Hans-CN");
+      const followDiff = Number(isFollowedBoard(b.key, followedSet, mergeByGroupKey)) - Number(
+        isFollowedBoard(a.key, followedSet, mergeByGroupKey)
+      );
+      if (followDiff !== 0) return followDiff;
+      const startA = startOf(a.key);
+      const startB = startOf(b.key);
+      if (startA !== startB) return startB.localeCompare(startA);
+      const rankA = rankByBoard?.get(a.key) ?? null;
+      const rankB = rankByBoard?.get(b.key) ?? null;
+      if (rankA !== null && rankB !== null && rankA !== rankB) return rankA - rankB;
+      if (rankA === null && rankB !== null) return 1;
+      if (rankB === null && rankA !== null) return -1;
+      return byName(a, b);
     });
-  }, [groups, boardOrder]);
+  }, [groups, boardOrder, followedSet, mergeByGroupKey, boardMeta, lifecycleMap]);
 
   /** 分组在某日期的周期阶段 */
   const stageForGroup = (groupKey: string, date: string) =>
@@ -415,7 +528,113 @@ export function EchelonGrid({
     }
   };
 
+  /** 点亮/取消特别关注：合并板块的关注落到它的全部成员板块上 */
+  const toggleFavorite = (groupKey: string) => {
+    const mergeGroup = isMergeBoardKey(groupKey)
+      ? mergeByGroupKey.get(mergeGroupKeyOf(groupKey))
+      : undefined;
+    const keys = mergeGroup?.boardKeys ?? [groupKey];
+    const wasFollowed = isFollowedBoard(groupKey, followedSet, mergeByGroupKey);
+    setFavorites((prev) =>
+      wasFollowed
+        ? prev.filter((key) => !keys.includes(key))
+        : [...new Set([...prev, ...keys])]
+    );
+
+    if (!canPersistRemote || !marksUserId) return;
+    try {
+      const supabase = createClient();
+      if (wasFollowed) {
+        void supabase
+          .from("board_user_favorites")
+          .delete()
+          .eq("user_id", marksUserId)
+          .in("board_key", keys)
+          .then(({ error }) => {
+            if (error) console.warn("[favorites] 取消特别关注失败：", error.message);
+          });
+      } else {
+        void supabase
+          .from("board_user_favorites")
+          .upsert(
+            keys.map((boardKey) => ({ user_id: marksUserId, board_key: boardKey })),
+            { onConflict: "user_id,board_key" }
+          )
+          .then(({ error }) => {
+            if (error) console.warn("[favorites] 保存特别关注失败：", error.message);
+          });
+      }
+    } catch (error) {
+      console.warn(
+        "[favorites] 特别关注写入异常：",
+        error instanceof Error ? error.message : error
+      );
+    }
+  };
+
   const dataWidth = days.length * COL_WIDTH;
+
+  const [labelWidth, setLabelWidth] = useState(LABEL_WIDTH_DEFAULT);
+  const labelWidthRef = useRef(LABEL_WIDTH_DEFAULT);
+  const labelResizeState = useRef<{
+    startX: number;
+    startWidth: number;
+    pointerId: number;
+  } | null>(null);
+  const [resizingLabel, setResizingLabel] = useState(false);
+  /** 鼠标悬停在哪个板块（左栏标签或右栏数据行）上，用于按需显示该板块的关注星标 */
+  const [hoveredGroupKey, setHoveredGroupKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(LABEL_WIDTH_STORAGE_KEY);
+      const parsed = raw ? Number(raw) : NaN;
+      if (Number.isFinite(parsed)) {
+        const width = clampLabelWidth(parsed);
+        labelWidthRef.current = width;
+        setLabelWidth(width);
+      }
+    } catch {
+      // 本地宽度记录损坏时忽略，沿用默认值
+    }
+  }, []);
+
+  const startLabelResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    labelResizeState.current = {
+      startX: event.clientX,
+      startWidth: labelWidthRef.current,
+      pointerId: event.pointerId,
+    };
+    setResizingLabel(true);
+  };
+
+  const moveLabelResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    const state = labelResizeState.current;
+    if (!state || state.pointerId !== event.pointerId) return;
+    const next = clampLabelWidth(state.startWidth + event.clientX - state.startX);
+    labelWidthRef.current = next;
+    setLabelWidth(next);
+  };
+
+  const endLabelResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    const state = labelResizeState.current;
+    if (!state || state.pointerId !== event.pointerId) return;
+    const el = event.currentTarget;
+    if (el.hasPointerCapture(event.pointerId)) {
+      el.releasePointerCapture(event.pointerId);
+    }
+    labelResizeState.current = null;
+    setResizingLabel(false);
+    try {
+      window.localStorage.setItem(LABEL_WIDTH_STORAGE_KEY, String(labelWidthRef.current));
+    } catch {
+      // 隐私模式等无法写入时忽略
+    }
+  };
 
   const mainScrollRef = useRef<HTMLDivElement>(null);
   const headerScrollRef = useRef<HTMLDivElement>(null);
@@ -559,7 +778,11 @@ export function EchelonGrid({
   }, [dataWidth]);
 
   return (
-    <div className="flex w-full min-w-0 flex-col overflow-hidden rounded-lg border border-line bg-canvas">
+    <div
+      className={`flex w-full min-w-0 flex-col overflow-hidden rounded-lg border border-line bg-canvas ${
+        resizingLabel ? "select-none" : ""
+      }`}
+    >
       {/* 夺权图：显示时撑开高度，整个表格随之下移 */}
       <div
         className={`grid shrink-0 transition-[grid-template-rows,opacity] duration-300 ease-out ${
@@ -575,8 +798,8 @@ export function EchelonGrid({
       {/* 表头行：左角 + 可横滑的日期 */}
       <div className="flex shrink-0 border-b border-line">
         <div
-          className="flex shrink-0 items-center justify-between gap-2 border-r border-line bg-surface px-2 py-2.5 shadow-[4px_0_10px_-4px_rgba(0,0,0,0.6)]"
-          style={{ width: LABEL_WIDTH, flex: `0 0 ${LABEL_WIDTH}px` }}
+          className="relative flex shrink-0 items-center justify-between gap-2 border-r border-line bg-surface px-2 py-2.5 shadow-[4px_0_10px_-4px_rgba(0,0,0,0.6)]"
+          style={{ width: labelWidth, flex: `0 0 ${labelWidth}px` }}
         >
           <span className="text-xs font-medium text-inkMuted">板块 / 梯队</span>
           <span className="flex gap-1">
@@ -595,6 +818,12 @@ export function EchelonGrid({
               全折
             </button>
           </span>
+          <LabelResizeHandle
+            onPointerDown={startLabelResize}
+            onPointerMove={moveLabelResize}
+            onPointerUp={endLabelResize}
+            onPointerCancel={endLabelResize}
+          />
         </div>
         <div
           ref={headerScrollRef}
@@ -648,14 +877,14 @@ export function EchelonGrid({
         ) : (
           <>
         <div
+          className="relative flex shrink-0 flex-col"
+          style={{ width: labelWidth, flex: `0 0 ${labelWidth}px` }}
+        >
+        <div
           ref={labelScrollRef}
           onScroll={onLabelScroll}
-          className="shrink-0 overflow-x-hidden overflow-y-auto border-r border-line bg-canvas shadow-[4px_0_10px_-4px_rgba(0,0,0,0.6)] [-webkit-overflow-scrolling:touch]"
-          style={{
-            width: LABEL_WIDTH,
-            flex: `0 0 ${LABEL_WIDTH}px`,
-            scrollbarWidth: "none",
-          }}
+          className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto border-r border-line bg-canvas shadow-[4px_0_10px_-4px_rgba(0,0,0,0.6)] [-webkit-overflow-scrolling:touch]"
+          style={{ scrollbarWidth: "none" }}
         >
           {sortedGroups.map((group, groupIndex) => {
             const isCollapsed = collapsed.has(group.key);
@@ -666,62 +895,90 @@ export function EchelonGrid({
             const mergeGroup = isMergeBoardKey(group.key)
               ? mergeByGroupKey.get(mergeGroupKeyOf(group.key))
               : undefined;
+            const followed = isFollowedBoard(group.key, followedSet, mergeByGroupKey);
             return (
-              <section key={group.key} className="border-b border-line/80">
+              <section
+                key={group.key}
+                onMouseEnter={() => setHoveredGroupKey(group.key)}
+                onMouseLeave={() =>
+                  setHoveredGroupKey((prev) => (prev === group.key ? null : prev))
+                }
+                className="border-b border-line/80"
+              >
+                <div className="relative flex h-14 items-stretch bg-surface/90 hover:bg-line/80">
                 <button
                   type="button"
                   onClick={() => toggleTheme(group.key)}
-                  className="flex h-10 w-full flex-col justify-center gap-0.5 overflow-hidden bg-surface/90 px-2 text-left hover:bg-line/80"
+                  className="flex h-14 min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 text-left"
                 >
-                  <span className="flex w-full min-w-0 items-center gap-1.5">
-                    <span className="shrink-0 text-xs text-inkMuted" aria-hidden>
-                      {isCollapsed ? "▶" : "▼"}
-                    </span>
-                    <span
-                      className="min-w-0 flex-1 truncate text-sm font-semibold text-amber-800 dark:text-accent"
-                      title={
-                        mergeGroup
-                          ? `${formatBoardLabel(meta)}｜合并自：${mergeGroup.boardKeys.join("、")}`
-                          : meta
-                            ? formatBoardLabel(meta)
-                            : group.key
-                      }
-                    >
-                      {boardName}
-                    </span>
-                    {lc?.status === "ended" ? (
+                    <span className="flex w-full min-w-0 items-start gap-1.5">
+                      <span className="mt-0.5 shrink-0 text-xs text-inkMuted" aria-hidden>
+                        {isCollapsed ? "▶" : "▼"}
+                      </span>
                       <span
-                        className="shrink-0 whitespace-nowrap rounded bg-line px-1 py-0.5 text-[10px] text-inkMuted"
+                        className="min-w-0 flex-1 break-words text-sm font-semibold leading-5 text-amber-800 dark:text-accent line-clamp-2"
                         title={
-                          lc.leaderAtEnd
-                            ? `高标 ${lc.leaderAtEnd.name} 峰值 ${lc.leaderAtEnd.peakPrice.toFixed(2)} → ${lc.leaderAtEnd.lastPrice.toFixed(2)}`
-                            : undefined
+                          mergeGroup
+                            ? `${formatBoardLabel(meta)}｜合并自：${mergeGroup.boardKeys.join("、")}`
+                            : meta
+                              ? formatBoardLabel(meta)
+                              : group.key
                         }
                       >
-                        已结束
+                        {boardName}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        {lc?.status === "ended" ? (
+                          <span
+                            className="shrink-0 whitespace-nowrap rounded bg-line px-1 py-0.5 text-[10px] text-inkMuted"
+                            title={
+                              lc.leaderAtEnd
+                                ? `高标 ${lc.leaderAtEnd.name} 峰值 ${lc.leaderAtEnd.peakPrice.toFixed(2)} → ${lc.leaderAtEnd.lastPrice.toFixed(2)}`
+                                : undefined
+                            }
+                          >
+                            已结束
+                          </span>
+                        ) : null}
+                        {meta ? (
+                          <span
+                            className="shrink-0 whitespace-nowrap text-[11px] font-medium text-inkMuted"
+                            title={`今日涨停 ${meta.latestCount} 家 · 最高 ${meta.latestMaxBoard} 板 · 活口 ${meta.latestAliveCount} · 封板率 ${Math.round(meta.latestSealRate * 100)}% · 跟踪 ${group.rows.length} 只`}
+                          >
+                            今日 {meta.latestCount}
+                          </span>
+                        ) : (
+                          <span className="shrink-0 whitespace-nowrap text-[11px] text-inkMuted">
+                            {group.rows.length}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    {startDate || mergeGroup ? (
+                      <span className="truncate pl-4 pr-6 text-[10px] leading-3 text-inkDim">
+                        {mergeGroup ? `合并 ${mergeGroup.boardKeys.length} 个板块` : ""}
+                        {mergeGroup && startDate ? " · " : ""}
+                        {startDate ? `创建于 ${startDate}` : ""}
                       </span>
                     ) : null}
-                    {meta ? (
-                      <span
-                        className="shrink-0 whitespace-nowrap text-[11px] font-medium text-inkMuted"
-                        title={`今日涨停 ${meta.latestCount} 家 · 最高 ${meta.latestMaxBoard} 板 · 活口 ${meta.latestAliveCount} · 封板率 ${Math.round(meta.latestSealRate * 100)}% · 跟踪 ${group.rows.length} 只`}
-                      >
-                        今日 {meta.latestCount}
-                      </span>
-                    ) : (
-                      <span className="shrink-0 whitespace-nowrap text-[11px] text-inkMuted">
-                        {group.rows.length}
-                      </span>
-                    )}
-                  </span>
-                  {startDate || mergeGroup ? (
-                    <span className="truncate pl-4 text-[10px] leading-3 text-inkDim">
-                      {mergeGroup ? `合并 ${mergeGroup.boardKeys.length} 个板块` : ""}
-                      {mergeGroup && startDate ? " · " : ""}
-                      {startDate ? `创建于 ${startDate}` : ""}
-                    </span>
-                  ) : null}
+                  </button>
+                <button
+                  type="button"
+                  onClick={() => toggleFavorite(group.key)}
+                  aria-pressed={followed}
+                  aria-label={`${followed ? "取消特别关注" : "特别关注"} ${boardName}`}
+                  title={followed ? "取消特别关注" : "特别关注（置顶显示）"}
+                  className={`absolute bottom-1 right-1 flex h-5 w-5 items-center justify-center transition-opacity ${
+                    followed ? "text-amber-400" : "text-inkDim hover:text-amber-500"
+                  } ${
+                    hoveredGroupKey === group.key
+                      ? "pointer-events-auto opacity-100"
+                      : "pointer-events-none opacity-0 focus-visible:pointer-events-auto focus-visible:opacity-100"
+                  }`}
+                >
+                  <FollowStar followed={followed} />
                 </button>
+                </div>
                 {!isCollapsed
                   ? group.rows.map((row, indexInGroup) => {
                       const mark = recognition[row.id];
@@ -756,6 +1013,13 @@ export function EchelonGrid({
             );
           })}
         </div>
+        <LabelResizeHandle
+          onPointerDown={startLabelResize}
+          onPointerMove={moveLabelResize}
+          onPointerUp={endLabelResize}
+          onPointerCancel={endLabelResize}
+        />
+        </div>
 
         <div
           ref={mainScrollRef}
@@ -773,7 +1037,14 @@ export function EchelonGrid({
             {sortedGroups.map((group, groupIndex) => {
               const isCollapsed = collapsed.has(group.key);
               return (
-                <section key={group.key} className="border-b border-line/80">
+                <section
+                  key={group.key}
+                  onMouseEnter={() => setHoveredGroupKey(group.key)}
+                  onMouseLeave={() =>
+                    setHoveredGroupKey((prev) => (prev === group.key ? null : prev))
+                  }
+                  className="border-b border-line/80"
+                >
                   <div className="flex bg-surface/20">
                     {days.map((day) => {
                       const stage = stageForGroup(group.key, day.date);
@@ -783,7 +1054,7 @@ export function EchelonGrid({
                           className="shrink-0 border-r border-line/30"
                           style={{ width: COL_WIDTH, flex: "0 0 auto" }}
                         >
-                          <div className="flex h-10 items-center justify-center px-1 text-[10px] text-inkDim">
+                          <div className="flex h-14 items-center justify-center px-1 text-[10px] text-inkDim">
                             {stage ? (
                               <span
                                 className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium ${STAGE_CLASS[stage]}`}

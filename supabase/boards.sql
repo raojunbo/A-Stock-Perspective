@@ -172,3 +172,30 @@ grant all on public.user_board_merges to service_role;
 -- 合并视图里的辨识度标记以虚拟板块 key（merge:...）落库，去掉 board_key 外键约束
 alter table public.board_user_marks
   drop constraint if exists board_user_marks_board_key_fkey;
+
+-- 用户特别关注的板块：只影响本人列表排序（关注置顶），按用户隔离
+-- 注意：不建到 board_registry 的外键，与 board_user_marks 保持一致
+create table if not exists public.board_user_favorites (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  board_key text not null,             -- 被关注的板块实例 key
+  created_at timestamptz not null default now(),
+  primary key (user_id, board_key)
+);
+
+alter table public.board_user_favorites enable row level security;
+
+drop policy if exists "board_user_favorites_select_own" on public.board_user_favorites;
+create policy "board_user_favorites_select_own" on public.board_user_favorites
+  for select using (auth.uid() = user_id);
+drop policy if exists "board_user_favorites_insert_own" on public.board_user_favorites;
+create policy "board_user_favorites_insert_own" on public.board_user_favorites
+  for insert with check (auth.uid() = user_id);
+drop policy if exists "board_user_favorites_update_own" on public.board_user_favorites;
+create policy "board_user_favorites_update_own" on public.board_user_favorites
+  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists "board_user_favorites_delete_own" on public.board_user_favorites;
+create policy "board_user_favorites_delete_own" on public.board_user_favorites
+  for delete using (auth.uid() = user_id);
+
+grant select, insert, update, delete on public.board_user_favorites to authenticated;
+grant all on public.board_user_favorites to service_role;

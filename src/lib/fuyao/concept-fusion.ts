@@ -27,6 +27,9 @@ import type {
 
 export const MIN_NARRATIVE_STOCKS = 4; // 分词至少覆盖 4 家涨停才成组（过滤独立个股利好）
 
+/** 板块活跃度的「近期」口径：最新交易日及之前 4 个交易日 */
+export const RECENT_BOARD_DAYS = 5;
+
 /** 非题材分词（交易属性 / 事件驱动 / 指数类），不参与板块归属 */
 export const NOISE_CONCEPT_RE =
   /融资融券|转融通|沪股通|深股通|港股通|MSCI|富时罗素|标普|道琼斯|同花顺全A|全A|减持新规|预增|预减|扭亏|高送转|送转|摘帽|ST|次新|破净|百元股|低价股|高价股|回购|增持|减持|股权激励|定增|增发|配股|可转债|国企改革|央企|中字头/;
@@ -172,6 +175,92 @@ export function computeBoardStage(
   }
   state.prevStage = stage;
   return stage;
+}
+
+type BoardActivity = {
+  /** 0 = 今日有涨停；1 = 今日没有但近期有涨停；2 = 近期都没有涨停 */
+  tier: 0 | 1 | 2;
+  /** 近 RECENT_BOARD_DAYS 个交易日累计涨停家数（含不足 4 家未成组的日子） */
+  recentCount: number;
+  /** 近 RECENT_BOARD_DAYS 个交易日的最高连板 */
+  recentMaxBoard: number;
+  /** 最后一天有涨停的日期；统计期内从未有涨停时取最后成组日 */
+  lastActiveDate: string;
+};
+
+/**
+ * 板块基础排序（原地排序），按活跃度分三档：
+ * 1. 今日有涨停：最高连板 → 今日涨停家数 → 活口 → 近期累计涨停家数；
+ * 2. 今日没有但近期有涨停：近期累计涨停家数 → 近期最高连板 → 最后一天有涨停的日期；
+ * 3. 近期都没有涨停：最后一天有涨停的日期，新的在前。
+ * 以上都相同时依次比较创建日（新的在前）和名称。
+ */
+export function sortBoardMetaEntries(
+  entries: BoardMetaSummary[],
+  context: {
+    /** 交易日（升序），最后一个视为「今日」 */
+    days: string[];
+    statsByBoard: Map<string, BoardDailyStat[]>;
+    registry: BoardRegistry;
+  }
+): void {
+  const recentDates = new Set(context.days.slice(-RECENT_BOARD_DAYS));
+  const decorated = entries.map((entry) => {
+    let recentCount = 0;
+    let recentMaxBoard = 0;
+    let lastActiveDate = "";
+    // 每日统计按日期升序，最后一个有涨停的日子即最后活跃日
+    for (const stat of context.statsByBoard.get(entry.boardKey) ?? []) {
+      if (stat.limitUpCount <= 0) continue;
+      lastActiveDate = stat.date;
+      if (!recentDates.has(stat.date)) continue;
+      recentCount += stat.limitUpCount;
+      recentMaxBoard = Math.max(recentMaxBoard, stat.maxBoard);
+    }
+    const activity: BoardActivity = {
+      tier: entry.latestCount > 0 ? 0 : recentCount > 0 ? 1 : 2,
+      recentCount,
+      recentMaxBoard,
+      lastActiveDate:
+        lastActiveDate || context.registry[entry.boardKey]?.groupedDates.at(-1) || "",
+    };
+    return { entry, activity };
+  });
+
+  decorated.sort((left, right) => {
+    const a = left.activity;
+    const b = right.activity;
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.tier === 0) {
+      if (left.entry.latestMaxBoard !== right.entry.latestMaxBoard) {
+        return right.entry.latestMaxBoard - left.entry.latestMaxBoard;
+      }
+      if (left.entry.latestCount !== right.entry.latestCount) {
+        return right.entry.latestCount - left.entry.latestCount;
+      }
+      if (left.entry.latestAliveCount !== right.entry.latestAliveCount) {
+        return right.entry.latestAliveCount - left.entry.latestAliveCount;
+      }
+      if (a.recentCount !== b.recentCount) return b.recentCount - a.recentCount;
+    } else {
+      if (a.tier === 1) {
+        if (a.recentCount !== b.recentCount) return b.recentCount - a.recentCount;
+        if (a.recentMaxBoard !== b.recentMaxBoard) {
+          return b.recentMaxBoard - a.recentMaxBoard;
+        }
+      }
+      if (a.lastActiveDate !== b.lastActiveDate) {
+        return b.lastActiveDate.localeCompare(a.lastActiveDate);
+      }
+    }
+    if (left.entry.startDate !== right.entry.startDate) {
+      return right.entry.startDate.localeCompare(left.entry.startDate);
+    }
+    return left.entry.name.localeCompare(right.entry.name, "zh-Hans-CN");
+  });
+  decorated.forEach((item, index) => {
+    entries[index] = item.entry;
+  });
 }
 
 type LifecycleCandidate = {
@@ -494,7 +583,7 @@ export function buildConceptFusion(input: {
     limitUpByDay[day.date] = items;
   });
 
-  // 5 板块汇总与排序（按最新交易日家数降序、最高板、最近成组日、创建日、名称）
+  // 5 板块汇总与排序（按活跃度分档，规则见 sortBoardMetaEntries）
   const metaEntries: BoardMetaSummary[] = windowInstances.map((record) => {
     const stats = statsByBoard.get(record.boardKey) ?? [];
     const latest = stats.find((stat) => stat.date === latestDate);
@@ -513,14 +602,10 @@ export function buildConceptFusion(input: {
       peakCount,
     };
   });
-  metaEntries.sort((a, b) => {
-    if (b.latestCount !== a.latestCount) return b.latestCount - a.latestCount;
-    if (b.latestMaxBoard !== a.latestMaxBoard) return b.latestMaxBoard - a.latestMaxBoard;
-    const aLastGrouped = boardRegistry[a.boardKey]?.groupedDates.at(-1) ?? "";
-    const bLastGrouped = boardRegistry[b.boardKey]?.groupedDates.at(-1) ?? "";
-    if (aLastGrouped !== bLastGrouped) return bLastGrouped.localeCompare(aLastGrouped);
-    if (a.startDate !== b.startDate) return b.startDate.localeCompare(a.startDate);
-    return a.name.localeCompare(b.name, "zh-Hans-CN");
+  sortBoardMetaEntries(metaEntries, {
+    days: days.map((day) => day.date),
+    statsByBoard,
+    registry: boardRegistry,
   });
 
   const boardOrder: string[] = [];

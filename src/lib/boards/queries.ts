@@ -36,6 +36,8 @@ export type BoardPageData = {
   marksUserId: string | null;
   /** 当前用户的板块合并组（只影响本人视图；未登录时为空，页面改用 localStorage） */
   merges: BoardMergeGroup[];
+  /** 当前用户特别关注的板块 key（用于列表置顶；未登录时为空，页面改用 localStorage） */
+  favoriteKeys: string[];
 };
 
 const EMPTY: BoardPageData = {
@@ -46,6 +48,7 @@ const EMPTY: BoardPageData = {
   autoMarks: {},
   marksUserId: null,
   merges: [],
+  favoriteKeys: [],
 };
 
 type BoardRegistryRow = {
@@ -97,6 +100,10 @@ type MergeRow = {
   group_key: string;
   name: string;
   board_keys: string[] | null;
+};
+
+type FavoriteRow = {
+  board_key: string;
 };
 
 function num(value: unknown, fallback = 0): number {
@@ -312,6 +319,23 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
         )
       : []
   );
+  const userFavoritesPromise: Promise<string[]> = userIdPromise.then((userId) =>
+    userId
+      ? safeQuery<FavoriteRow>("board_user_favorites", (from, to, withCount) =>
+          supabase
+            .from("board_user_favorites")
+            .select("board_key", withCount ? { count: "exact" } : undefined)
+            .eq("user_id", userId)
+            .order("board_key", { ascending: true })
+            .range(from, to)
+            .then((res) => ({
+              data: res.data as FavoriteRow[] | null,
+              error: res.error,
+              count: res.count,
+            }))
+        ).then((rows) => rows.map((row) => row.board_key))
+      : []
+  );
   // 近 PRICE_WINDOW_DAYS 天行情：够回算连板数与涨停形态（需要 OHLC）
   const priceRowsPromise: Promise<StockDailyPriceRow[]> = latestTradeDatePromise.then(
     (latestDate) =>
@@ -339,16 +363,25 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
         : Promise.resolve<StockDailyPriceRow[]>([])
   );
 
-  const [registryRows, stockRows, autoRows, userRows, mergeRows, priceRows, userId] =
-    await Promise.all([
-      registryRowsPromise,
-      boardStocksPromise,
-      autoMarksPromise,
-      userMarksPromise,
-      userMergesPromise,
-      priceRowsPromise,
-      userIdPromise,
-    ]);
+  const [
+    registryRows,
+    stockRows,
+    autoRows,
+    userRows,
+    mergeRows,
+    favoriteKeys,
+    priceRows,
+    userId,
+  ] = await Promise.all([
+    registryRowsPromise,
+    boardStocksPromise,
+    autoMarksPromise,
+    userMarksPromise,
+    userMergesPromise,
+    userFavoritesPromise,
+    priceRowsPromise,
+    userIdPromise,
+  ]);
 
   const registry: BoardRegistry = {};
   for (const row of registryRows) {
@@ -412,5 +445,6 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     autoMarks,
     marksUserId: userId,
     merges,
+    favoriteKeys,
   };
 });

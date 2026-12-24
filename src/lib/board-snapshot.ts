@@ -1,9 +1,12 @@
 import { maxPresetTradingDayCount } from "@/lib/date-range";
-import { computeBoardStage, type BoardDailyStat } from "@/lib/fuyao/concept-fusion";
+import {
+  computeBoardStage,
+  sortBoardMetaEntries,
+  type BoardDailyStat,
+} from "@/lib/fuyao/concept-fusion";
 import { isLimitUpPct, limitPctOf } from "@/lib/limit-up-style";
 import type {
   BoardMetaSummary,
-  BoardRecord,
   BoardRegistry,
   BoardStockRecord,
   LimitUpBoardStyle,
@@ -233,7 +236,7 @@ export function buildSnapshotFromBoardData(input: BoardSnapshotInput): MarketSna
     boardStages[record.boardKey] = stagesByDate;
   }
 
-  // 4 板块汇总与排序（与盘后作业同口径：最新家数 → 最高板 → 最近成组日 → 创建日 → 名称）
+  // 4 板块汇总与排序（与盘后作业同口径：按活跃度分档，规则见 sortBoardMetaEntries）
   const metaEntries: BoardMetaSummary[] = records.map((record) => {
     const stats = statsByBoard.get(record.boardKey) ?? [];
     const latest = stats.find((stat) => stat.date === windowEnd);
@@ -252,16 +255,7 @@ export function buildSnapshotFromBoardData(input: BoardSnapshotInput): MarketSna
       peakCount,
     };
   });
-  metaEntries.sort((a, b) => {
-    if (b.latestCount !== a.latestCount) return b.latestCount - a.latestCount;
-    if (b.latestMaxBoard !== a.latestMaxBoard) return b.latestMaxBoard - a.latestMaxBoard;
-    const lastGrouped = (record: BoardRecord) => record.groupedDates.at(-1) ?? "";
-    const aLastGrouped = lastGrouped(registry[a.boardKey]);
-    const bLastGrouped = lastGrouped(registry[b.boardKey]);
-    if (aLastGrouped !== bLastGrouped) return bLastGrouped.localeCompare(aLastGrouped);
-    if (a.startDate !== b.startDate) return b.startDate.localeCompare(a.startDate);
-    return a.name.localeCompare(b.name, "zh-Hans-CN");
-  });
+  sortBoardMetaEntries(metaEntries, { days: windowDates, statsByBoard, registry });
 
   const boardOrder: string[] = [];
   const boardMeta: Record<string, BoardMetaSummary> = {};

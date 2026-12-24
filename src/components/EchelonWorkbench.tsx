@@ -51,6 +51,8 @@ type Props = {
   marksUserId?: string | null;
   /** 当前用户的板块合并组（登录用户来自库，未登录来自 localStorage） */
   initialMerges?: BoardMergeGroup[];
+  /** 当前用户特别关注的板块 key（登录用户来自库，未登录来自 localStorage） */
+  initialFavorites?: string[];
 };
 
 type FilterMode = "all" | "recognition" | "branch";
@@ -88,6 +90,7 @@ export function EchelonWorkbench({
   autoMarks,
   marksUserId,
   initialMerges,
+  initialFavorites,
 }: Props) {
   const [presetId, setPresetId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
   const [filter, setFilter] = useState<FilterMode>("all");
@@ -497,6 +500,7 @@ export function EchelonWorkbench({
           autoMarks={viewAutoMarks}
           marksUserId={marksUserId}
           merges={merges}
+          initialFavorites={initialFavorites}
         />
       )}
 
