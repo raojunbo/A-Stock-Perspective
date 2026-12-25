@@ -15,6 +15,7 @@ import {
 import { formatBoardLabel } from "@/lib/board-label";
 import {
   applyBoardMerges,
+  applyCustomBoards,
   createMergeGroupKey,
   MERGE_STORAGE_KEY,
   normalizeMergeGroups,
@@ -128,55 +129,10 @@ export function EchelonWorkbench({
     }
   }, [merges, canPersistMerges]);
 
-  const saveMerge = useCallback(
-    (input: { name: string; boardKeys: string[] }) => {
-      const boardKeys = [...new Set(input.boardKeys)];
-      if (boardKeys.length < 2) return;
-      const groupKey = createMergeGroupKey(boardKeys);
-      const earliest = Object.values(boardRegistry ?? {})
-        .filter((record) => boardKeys.includes(record.boardKey))
-        .sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
-      const group: BoardMergeGroup = {
-        groupKey,
-        name: input.name.trim() || earliest?.name || boardKeys[0],
-        boardKeys,
-      };
-      setMerges((prev) => [
-        ...prev.filter((item) => item.groupKey !== groupKey),
-        group,
-      ]);
-      setMergeOpen(false);
-
-      if (!canPersistMerges || !marksUserId) return;
-      try {
-        const supabase = createClient();
-        void supabase
-          .from("user_board_merges")
-          .upsert(
-            {
-              user_id: marksUserId,
-              group_key: groupKey,
-              name: group.name,
-              board_keys: boardKeys,
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: "user_id,group_key" }
-          )
-          .then(({ error }) => {
-            if (error) console.warn("[merges] 保存板块合并失败：", error.message);
-          });
-      } catch (error) {
-        console.warn(
-          "[merges] 板块合并写入异常：",
-          error instanceof Error ? error.message : error
-        );
-      }
-    },
-    [boardRegistry, canPersistMerges, marksUserId]
-  );
-
   const deleteMerge = useCallback(
     (groupKey: string) => {
+      // 永久合并已升级为独立板块，不提供解除
+      if (merges.find((item) => item.groupKey === groupKey)?.permanent) return;
       setMerges((prev) => prev.filter((item) => item.groupKey !== groupKey));
       if (!canPersistMerges || !marksUserId) return;
       try {
@@ -196,10 +152,119 @@ export function EchelonWorkbench({
         );
       }
     },
+    [canPersistMerges, marksUserId, merges]
+  );
+
+  /** 落库一条合并组（未登录时由 localStorage 副作用负责持久化） */
+  const persistMergeSave = useCallback(
+    (group: BoardMergeGroup) => {
+      if (!canPersistMerges || !marksUserId) return;
+      try {
+        const supabase = createClient();
+        void supabase
+          .from("user_board_merges")
+          .upsert(
+            {
+              user_id: marksUserId,
+              group_key: group.groupKey,
+              name: group.name,
+              board_keys: group.boardKeys,
+              is_permanent: group.permanent ?? false,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "user_id,group_key" }
+          )
+          .then(({ error }) => {
+            if (error) console.warn("[merges] 保存板块合并失败：", error.message);
+          });
+      } catch (error) {
+        console.warn(
+          "[merges] 板块合并写入异常：",
+          error instanceof Error ? error.message : error
+        );
+      }
+    },
     [canPersistMerges, marksUserId]
   );
 
-  /** 合并 = 纯视图变换：合成虚拟板块后按同一口径重算，网格/排序/周期图天然一致 */
+  const saveMerge = useCallback(
+    (input: { name: string; boardKeys: string[]; replaceGroupKey?: string }) => {
+      const target = input.replaceGroupKey
+        ? merges.find((item) => item.groupKey === input.replaceGroupKey)
+        : undefined;
+      // 永久板块的成员已锁定：只接受改名，成员沿用原样、标识不变
+      const boardKeys = target?.permanent
+        ? target.boardKeys
+        : [...new Set(input.boardKeys)];
+      // 成员不足 2 个：编辑时把子板块点光了，等同解除该组
+      if (boardKeys.length < 2) {
+        if (input.replaceGroupKey) deleteMerge(input.replaceGroupKey);
+        return;
+      }
+      const groupKey = target?.permanent
+        ? target.groupKey
+        : createMergeGroupKey(boardKeys);
+      const earliest = Object.values(boardRegistry ?? {})
+        .filter((record) => boardKeys.includes(record.boardKey))
+        .sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
+      const group: BoardMergeGroup = {
+        groupKey,
+        name: input.name.trim() || earliest?.name || boardKeys[0],
+        boardKeys,
+        permanent: target?.permanent ?? false,
+      };
+      setMerges((prev) => [
+        ...prev.filter(
+          (item) =>
+            item.groupKey !== groupKey && item.groupKey !== input.replaceGroupKey
+        ),
+        group,
+      ]);
+      // 成员变了会换 groupKey，旧记录需要删掉（永久板块 key 不变，不会走到这里）
+      if (input.replaceGroupKey && input.replaceGroupKey !== groupKey) {
+        deleteMerge(input.replaceGroupKey);
+      }
+      persistMergeSave(group);
+    },
+    [boardRegistry, deleteMerge, merges, persistMergeSave]
+  );
+
+  /** 永久合并：把合并组升级为独立的自定义板块（成员锁定、不可解除） */
+  const makePermanent = useCallback(
+    (groupKey: string) => {
+      setMerges((prev) =>
+        prev.map((item) =>
+          item.groupKey === groupKey ? { ...item, permanent: true } : item
+        )
+      );
+      if (!canPersistMerges || !marksUserId) return;
+      try {
+        const supabase = createClient();
+        void supabase
+          .from("user_board_merges")
+          .update({ is_permanent: true, updated_at: new Date().toISOString() })
+          .eq("user_id", marksUserId)
+          .eq("group_key", groupKey)
+          .then(({ error }) => {
+            if (!error) return;
+            console.warn("[merges] 永久合并写入失败：", error.message);
+            setMerges((prev) =>
+              prev.map((item) =>
+                item.groupKey === groupKey ? { ...item, permanent: false } : item
+              )
+            );
+          });
+      } catch (error) {
+        console.warn(
+          "[merges] 永久合并异常：",
+          error instanceof Error ? error.message : error
+        );
+      }
+    },
+    [canPersistMerges, marksUserId]
+  );
+
+  /** 临时合并 = 替换成员板块；永久合并 = 附加一块独立的自定义板块 */
   const merged = useMemo(
     () =>
       applyBoardMerges({
@@ -209,27 +274,41 @@ export function EchelonWorkbench({
       }),
     [boardRegistry, boardStocks, merges]
   );
-  const hasMerge = merged.merges.length > 0;
+  const custom = useMemo(
+    () =>
+      applyCustomBoards({
+        registry: merged.registry,
+        boardStocks: merged.boardStocks,
+        groups: merges,
+      }),
+    [merged, merges]
+  );
+  const hasMerge = merged.merges.length > 0 || custom.customBoardKeys.length > 0;
 
   const viewSnapshot = useMemo(() => {
     if (!hasMerge) return snapshot;
     const next = buildSnapshotFromBoardData({
-      registry: merged.registry,
-      boardStocks: merged.boardStocks,
+      registry: custom.registry,
+      boardStocks: custom.boardStocks,
       stockPricesByDay: stockPricesByDay ?? {},
     });
     return next.days.length > 0 ? next : snapshot;
-  }, [hasMerge, merged, snapshot, stockPricesByDay]);
+  }, [hasMerge, custom, snapshot, stockPricesByDay]);
 
-  const viewRegistry = hasMerge ? merged.registry : boardRegistry;
-  const viewStocks = hasMerge ? merged.boardStocks : boardStocks;
+  const viewRegistry = hasMerge ? custom.registry : boardRegistry;
+  const viewStocks = hasMerge ? custom.boardStocks : boardStocks;
+  const hasTempMerge = merged.merges.length > 0;
   const viewMarks = useMemo(
-    () => (hasMerge ? remapRecognition(initialMarks, merged.aliasByBoardKey) : initialMarks),
-    [hasMerge, initialMarks, merged]
+    () =>
+      hasTempMerge
+        ? remapRecognition(initialMarks, merged.aliasByBoardKey)
+        : initialMarks,
+    [hasTempMerge, initialMarks, merged]
   );
   const viewAutoMarks = useMemo(
-    () => (hasMerge ? remapRecognition(autoMarks, merged.aliasByBoardKey) : autoMarks),
-    [hasMerge, autoMarks, merged]
+    () =>
+      hasTempMerge ? remapRecognition(autoMarks, merged.aliasByBoardKey) : autoMarks,
+    [hasTempMerge, autoMarks, merged]
   );
 
   const visibleDays = useMemo(
@@ -331,23 +410,38 @@ export function EchelonWorkbench({
     return map;
   }, [boardRegistry]);
 
-  /** 可参与合并的板块：按原始板块排序展示，已合并的板块需先解除 */
+  /** boardKey -> 所属临时合并组；永久合并的成员仍是独立板块，可继续参与新合并 */
+  const groupKeyByBoard = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const merge of merges) {
+      if (merge.permanent) continue;
+      for (const key of merge.boardKeys) map.set(key, merge.groupKey);
+    }
+    return map;
+  }, [merges]);
+
+  /** 弹窗里的板块：与左栏同口径，按创建日期倒序（越靠近现在越靠前），同一天按名称 */
   const mergeCandidates = useMemo<MergeCandidate[]>(() => {
-    const mergedKeys = new Set(merges.flatMap((item) => item.boardKeys));
-    const order = snapshot.boardOrder ?? Object.keys(boardRegistry ?? {});
-    return order
-      .filter((key) => boardRegistry?.[key] && !mergedKeys.has(key))
-      .map((key) => ({
-        boardKey: key,
-        label: boardLabels[key] ?? key,
-        latestCount: snapshot.boardMeta?.[key]?.latestCount ?? 0,
+    return Object.values(boardRegistry ?? {})
+      .sort((a, b) =>
+        a.startDate === b.startDate
+          ? a.name.localeCompare(b.name, "zh-Hans-CN")
+          : b.startDate.localeCompare(a.startDate)
+      )
+      .map((record) => ({
+        boardKey: record.boardKey,
+        name: record.name,
+        startDate: record.startDate,
+        label: boardLabels[record.boardKey] ?? record.boardKey,
+        latestCount: snapshot.boardMeta?.[record.boardKey]?.latestCount ?? 0,
+        groupKey: groupKeyByBoard.get(record.boardKey),
       }));
-  }, [merges, snapshot.boardOrder, snapshot.boardMeta, boardRegistry, boardLabels]);
+  }, [snapshot.boardMeta, boardRegistry, boardLabels, groupKeyByBoard]);
 
   return (
     <div className="flex min-w-0 flex-col gap-2">
       {theme ? (
-        <div className="flex flex-col gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-[13px] sm:flex-row sm:items-center sm:justify-between">
           <p className="text-inkMuted">
             当前筛选板块：
             <span className="font-medium text-accent">
@@ -364,18 +458,18 @@ export function EchelonWorkbench({
 
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <div className="flex items-center gap-2">
-          <span className="text-xs font-medium text-ink">视角</span>
+          <span className="text-[13px] font-medium text-ink">视角</span>
           <div className="flex items-center gap-0.5 rounded-md border border-line bg-surface p-0.5">
             <button
               type="button"
               aria-pressed
-              className="rounded bg-accent px-2.5 py-1 text-xs font-medium leading-4 text-onAccent"
+              className="rounded bg-accent px-2.5 py-1 text-[13px] font-medium leading-4 text-onAccent"
             >
               板块视角
             </button>
           </div>
 
-          <span className="text-xs font-medium text-ink" title="按板块内最高连板筛选，其他板块不显示">
+          <span className="text-[13px] font-medium text-ink" title="按板块内最高连板筛选，其他板块不显示">
             高度
           </span>
           <div className="flex items-center gap-0.5 rounded-md border border-line bg-surface p-0.5">
@@ -387,7 +481,7 @@ export function EchelonWorkbench({
                   type="button"
                   onClick={() => setHeightFilter(option.id)}
                   aria-pressed={active}
-                  className={`rounded px-2 py-1 text-[11px] leading-4 transition-colors ${
+                  className={`rounded px-2 py-1 text-xs leading-4 transition-colors ${
                     active
                       ? "bg-accent/10 font-medium text-accent"
                       : "text-inkMuted hover:text-ink"
@@ -403,7 +497,7 @@ export function EchelonWorkbench({
             type="button"
             onClick={() => setShowPower((prev) => !prev)}
             aria-expanded={showPower}
-            className={`rounded-md border px-2 py-1 text-[11px] leading-4 transition-colors ${
+            className={`rounded-md border px-2 py-1 text-xs leading-4 transition-colors ${
               showPower
                 ? "border-accent/30 bg-accent/10 text-accent"
                 : "border-line text-inkMuted hover:text-ink"
@@ -417,20 +511,21 @@ export function EchelonWorkbench({
             onClick={() => setMergeOpen(true)}
             aria-haspopup="dialog"
             title="按自己的理解把多个板块合成一个：只影响本人视图，底层板块不变"
-            className={`rounded-md border px-2 py-1 text-[11px] leading-4 transition-colors ${
-              hasMerge
+            className={`rounded-md border px-2 py-1 text-xs leading-4 transition-colors ${
+              hasTempMerge || custom.customBoardKeys.length > 0
                 ? "border-accent/30 bg-accent/10 text-accent"
                 : "border-line text-inkMuted hover:text-ink"
             }`}
           >
-            合并板块{hasMerge ? `（${merges.length}）` : ""}
+            合并板块
+            {hasTempMerge ? `（${merged.merges.length}）` : ""}
           </button>
-          <span className="text-[11px] text-inkDim" title="数据来源：同花顺扶摇">
+          <span className="text-xs text-inkDim" title="数据来源：同花顺扶摇">
             同花顺 · {viewSnapshot.days[viewSnapshot.days.length - 1]?.date ?? ""}
           </span>
           {viewSnapshot.boardMeta ? (
             <span
-              className="text-[11px] text-inkDim"
+              className="text-xs text-inkDim"
               title="涨停原因板块库：涨停原因拆词聚类至少 4 家成组后入册，按龙头回撤 50% 结束跟踪；同名实例按创建日期区分；成员入池后持续跟踪每日行情"
             >
               涨停原因板块库
@@ -438,7 +533,7 @@ export function EchelonWorkbench({
           ) : null}
         </div>
         <div className="flex items-center gap-1.5">
-          <span className="text-[11px] text-inkDim">筛选</span>
+          <span className="text-xs text-inkDim">筛选</span>
           <div className="flex items-center gap-0.5">
             {FILTER_OPTIONS.map((option) => {
               const active = filter === option.id;
@@ -448,7 +543,7 @@ export function EchelonWorkbench({
                   type="button"
                   onClick={() => setFilter(option.id)}
                   aria-pressed={active}
-                  className={`rounded px-2 py-0.5 text-[11px] leading-4 transition-colors ${
+                  className={`rounded px-2 py-0.5 text-xs leading-4 transition-colors ${
                     active
                       ? "bg-accent/10 font-medium text-accent"
                       : "text-inkMuted hover:bg-surface hover:text-ink"
@@ -464,14 +559,14 @@ export function EchelonWorkbench({
 
       {gridData.rows.length === 0 ? (
         <div className="rounded-lg border border-dashed border-line px-6 py-16 text-center">
-          <p className="text-sm text-inkMuted">
+          <p className="text-[15px] text-inkMuted">
             {activeTheme
               ? "当前时间范围内无该板块跟踪数据"
               : viewSnapshot.boardMeta
                 ? "当前时间范围内没有板块库跟踪数据"
                 : "当前条件下没有符合条件的板块"}
           </p>
-          <p className="mt-2 text-xs text-inkDim">
+          <p className="mt-2 text-[13px] text-inkDim">
             {viewSnapshot.boardMeta ? (
               "涨停原因拆词聚类至少 4 家才成组入册；成员入池后持续跟踪每日行情，可按高度/标记筛选，可在分词台账查看每日拆词明细。"
             ) : (
@@ -488,11 +583,12 @@ export function EchelonWorkbench({
       ) : (
         <EchelonGrid
           // 合并组变化即视为换了一套视图：重建网格，让标记/折叠状态按合并后的 key 重新初始化
-          key={[...merged.merges.map((item) => item.groupKey)].sort().join(";") || "none"}
+          key={
+            [...merges.map((item) => item.groupKey)].sort().join(";") || "none"
+          }
           data={gridData}
           themeLifecycles={lifecycles}
           themeStages={themeStages}
-          boardOrder={viewSnapshot.boardOrder}
           boardMeta={viewSnapshot.boardMeta}
           filter={filter}
           showPower={showPower}
@@ -512,6 +608,7 @@ export function EchelonWorkbench({
           onClose={() => setMergeOpen(false)}
           onSubmit={saveMerge}
           onDelete={deleteMerge}
+          onMakePermanent={makePermanent}
         />
       ) : null}
     </div>

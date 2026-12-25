@@ -9,7 +9,13 @@ import type {
   Recognition,
 } from "@/lib/types";
 import { cellColorClass, type CellColorClass } from "@/lib/echelon";
-import { isMergeBoardKey, mergeGroupKeyOf, type BoardMergeGroup } from "@/lib/board-merge";
+import {
+  isCustomBoardKey,
+  isMergeBoardKey,
+  isVirtualBoardKey,
+  mergeGroupKeyOf,
+  type BoardMergeGroup,
+} from "@/lib/board-merge";
 import { LIMIT_UP_STYLE_DESCRIPTIONS } from "@/lib/limit-up-style";
 import { buildPowerChart } from "@/lib/power-chart";
 import type { ThemeLifecycle, ThemeStageLabel } from "@/lib/theme-lifecycle";
@@ -18,11 +24,11 @@ import { formatBoardLabel } from "@/lib/board-label";
 import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 
-const COL_WIDTH = 112;
+const COL_WIDTH = 126;
 /** 左栏默认宽度；可拖动右边缘调整，范围见下 */
-const LABEL_WIDTH_DEFAULT = 164;
-const LABEL_WIDTH_MIN = 160;
-const LABEL_WIDTH_MAX = 200;
+const LABEL_WIDTH_DEFAULT = 182;
+const LABEL_WIDTH_MIN = 172;
+const LABEL_WIDTH_MAX = 220;
 const LABEL_WIDTH_STORAGE_KEY = "echelon-label-width-v1";
 
 function clampLabelWidth(width: number): number {
@@ -134,16 +140,16 @@ function CellContent({
     ? LIMIT_UP_STYLE_DESCRIPTIONS[cell.limitUpBoardStyle]
     : undefined;
   return (
-    <div className="flex min-h-[51px] flex-col justify-center gap-0.5 px-2 py-1.5">
+    <div className="flex min-h-[58px] flex-col justify-center gap-0.5 px-2 py-1.5">
       <div
-        className={`flex min-w-0 items-center gap-1 text-sm font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
+        className={`flex min-w-0 items-center gap-1 text-[15px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
       >
         <span className="truncate">{cell.name}</span>
         {recognition ? <RecognitionStar recognition={recognition} /> : null}
       </div>
       {cell.subline ? (
         <div
-          className={`truncate text-[11px] leading-tight ${
+          className={`truncate text-xs leading-tight ${
             colors?.subFg ??
             (cell.isLimitUp ? "text-amber-800 dark:text-amber-200" : "text-inkMuted")
           }`}
@@ -185,7 +191,7 @@ function DataRow({
                 <CellContent cell={cell} colors={colors} recognition={recognition} />
               </div>
             ) : (
-              <div className="min-h-[51px]" />
+              <div className="min-h-[58px]" />
             )}
           </div>
         );
@@ -216,8 +222,6 @@ type Props = {
   themeStages?: Map<string, Map<string, ThemeStageLabel>>;
   /** 过滤维度：全部 / 有辨识度标记 / 仅总龙头与龙头 */
   filter?: "all" | "recognition" | "branch";
-  /** 板块基础排序（按活跃度分档）的名次；左栏分组按创建日期排序，同创建日时用它兜底 */
-  boardOrder?: string[];
   /** 融合产物：板块汇总（今日涨停家数 / 指标 tooltip） */
   boardMeta?: Record<string, BoardMetaSummary>;
   /** 是否在表格上方展示周期演变图 */
@@ -239,7 +243,6 @@ export function EchelonGrid({
   themeLifecycles = [],
   themeStages,
   filter = "all",
-  boardOrder,
   boardMeta,
   showPower = false,
   initialMarks,
@@ -406,31 +409,25 @@ export function EchelonGrid({
       .filter((group) => group.rows.length > 0);
   }, [themeGroups, filter, recognition]);
 
-  /** 特别关注的板块置顶，其余按创建日期新的在前；创建日相同再看活跃度名次与名称 */
+  /** 特别关注的板块置顶；其余一律按创建日期排序，越靠近现在越靠前（同一天按名称，同名时系统板块在前） */
   const sortedGroups = useMemo(() => {
-    const byName = (a: { key: string }, b: { key: string }) =>
-      a.key.localeCompare(b.key, "zh-Hans-CN");
     const startOf = (key: string) =>
       boardMeta?.[key]?.startDate ?? lifecycleMap.get(key)?.startDate ?? "";
-    const rankByBoard = boardOrder
-      ? new Map(boardOrder.map((name, index) => [name, index] as const))
-      : null;
     return [...groups].sort((a, b) => {
-      const followDiff = Number(isFollowedBoard(b.key, followedSet, mergeByGroupKey)) - Number(
-        isFollowedBoard(a.key, followedSet, mergeByGroupKey)
-      );
+      const followDiff =
+        Number(isFollowedBoard(b.key, followedSet, mergeByGroupKey)) -
+        Number(isFollowedBoard(a.key, followedSet, mergeByGroupKey));
       if (followDiff !== 0) return followDiff;
       const startA = startOf(a.key);
       const startB = startOf(b.key);
       if (startA !== startB) return startB.localeCompare(startA);
-      const rankA = rankByBoard?.get(a.key) ?? null;
-      const rankB = rankByBoard?.get(b.key) ?? null;
-      if (rankA !== null && rankB !== null && rankA !== rankB) return rankA - rankB;
-      if (rankA === null && rankB !== null) return 1;
-      if (rankB === null && rankA !== null) return -1;
-      return byName(a, b);
+      // 同名板块：系统板块排在自定义板块之前，避免两行位置随机
+      const customA = isCustomBoardKey(a.key);
+      const customB = isCustomBoardKey(b.key);
+      if (customA !== customB) return customA ? 1 : -1;
+      return a.key.localeCompare(b.key, "zh-Hans-CN");
     });
-  }, [groups, boardOrder, followedSet, mergeByGroupKey, boardMeta, lifecycleMap]);
+  }, [groups, followedSet, mergeByGroupKey, boardMeta, lifecycleMap]);
 
   /** 分组在某日期的周期阶段 */
   const stageForGroup = (groupKey: string, date: string) =>
@@ -444,7 +441,9 @@ export function EchelonGrid({
     const labels: Record<string, string> = {};
     for (const group of sortedGroups) {
       const meta = boardMeta?.[group.key];
-      labels[group.key] = meta ? formatBoardLabel(meta) : group.key;
+      const label = meta ? formatBoardLabel(meta) : group.key;
+      // 自定义板块（永久合并）在图例里始终带标识，避免与同名系统板块混淆
+      labels[group.key] = isCustomBoardKey(group.key) ? `${label} · 自定义` : label;
     }
     return buildPowerChart({ groups: sortedGroups, days, recognition, labels });
   }, [sortedGroups, days, recognition, boardMeta]);
@@ -801,19 +800,19 @@ export function EchelonGrid({
           className="relative flex shrink-0 items-center justify-between gap-2 border-r border-line bg-surface px-2 py-2.5 shadow-[4px_0_10px_-4px_rgba(0,0,0,0.6)]"
           style={{ width: labelWidth, flex: `0 0 ${labelWidth}px` }}
         >
-          <span className="text-xs font-medium text-inkMuted">板块 / 梯队</span>
+          <span className="text-[13px] font-medium text-inkMuted">板块 / 梯队</span>
           <span className="flex gap-1">
             <button
               type="button"
               onClick={expandAll}
-              className="rounded px-1.5 py-0.5 text-[10px] text-inkMuted hover:bg-line hover:text-ink"
+              className="rounded px-1.5 py-0.5 text-[11px] text-inkMuted hover:bg-line hover:text-ink"
             >
               全开
             </button>
             <button
               type="button"
               onClick={collapseAll}
-              className="rounded px-1.5 py-0.5 text-[10px] text-inkMuted hover:bg-line hover:text-ink"
+              className="rounded px-1.5 py-0.5 text-[11px] text-inkMuted hover:bg-line hover:text-ink"
             >
               全折
             </button>
@@ -848,8 +847,8 @@ export function EchelonGrid({
                   className="shrink-0 border-r border-line/80 py-2 text-center"
                   style={{ width: COL_WIDTH, flex: "0 0 auto" }}
                 >
-                  <div className="text-xs font-medium text-ink">{dateLabel}</div>
-                  <div className="text-[11px] text-inkMuted">{weekday}</div>
+                  <div className="text-[13px] font-medium text-ink">{dateLabel}</div>
+                  <div className="text-xs text-inkMuted">{weekday}</div>
                 </div>
               );
             })}
@@ -867,10 +866,10 @@ export function EchelonGrid({
       >
         {filter !== "all" && groups.length === 0 ? (
           <div className="flex-1 px-6 py-16 text-center">
-            <p className="text-sm text-inkMuted">
+            <p className="text-[15px] text-inkMuted">
               {filter === "branch" ? "暂无龙头类标记" : "暂无辨识度标记"}
             </p>
-            <p className="mt-2 text-xs text-inkDim">
+            <p className="mt-2 text-[13px] text-inkDim">
               将筛选切回「全部」，点击股票即可标记总龙头 / 龙头 / 卡位。
             </p>
           </div>
@@ -892,7 +891,7 @@ export function EchelonGrid({
             const lc = lifecycleMap.get(group.key);
             const boardName = meta?.name ?? group.key;
             const startDate = meta?.startDate ?? lc?.startDate;
-            const mergeGroup = isMergeBoardKey(group.key)
+            const mergeGroup = isVirtualBoardKey(group.key)
               ? mergeByGroupKey.get(mergeGroupKeyOf(group.key))
               : undefined;
             const followed = isFollowedBoard(group.key, followedSet, mergeByGroupKey);
@@ -905,21 +904,23 @@ export function EchelonGrid({
                 }
                 className="border-b border-line/80"
               >
-                <div className="relative flex h-14 items-stretch bg-surface/90 hover:bg-line/80">
+                <div className="relative flex h-16 items-stretch bg-surface/90 hover:bg-line/80">
                 <button
                   type="button"
                   onClick={() => toggleTheme(group.key)}
-                  className="flex h-14 min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 text-left"
+                  className="flex h-16 min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 text-left"
                 >
                     <span className="flex w-full min-w-0 items-start gap-1.5">
-                      <span className="mt-0.5 shrink-0 text-xs text-inkMuted" aria-hidden>
+                      <span className="mt-0.5 shrink-0 text-[13px] text-inkMuted" aria-hidden>
                         {isCollapsed ? "▶" : "▼"}
                       </span>
                       <span
-                        className="min-w-0 flex-1 break-words text-sm font-semibold leading-5 text-amber-800 dark:text-accent line-clamp-2"
+                        className="min-w-0 flex-1 break-words text-[15px] font-semibold leading-5 text-amber-800 dark:text-accent line-clamp-2"
                         title={
                           mergeGroup
-                            ? `${formatBoardLabel(meta)}｜合并自：${mergeGroup.boardKeys.join("、")}`
+                            ? `${formatBoardLabel(meta)}｜${
+                                isCustomBoardKey(group.key) ? "自定义板块｜合并" : "合并"
+                              }自：${mergeGroup.boardKeys.join("、")}`
                             : meta
                               ? formatBoardLabel(meta)
                               : group.key
@@ -930,7 +931,7 @@ export function EchelonGrid({
                       <span className="flex shrink-0 items-center gap-1">
                         {lc?.status === "ended" ? (
                           <span
-                            className="shrink-0 whitespace-nowrap rounded bg-line px-1 py-0.5 text-[10px] text-inkMuted"
+                            className="shrink-0 whitespace-nowrap rounded bg-line px-1 py-0.5 text-[11px] text-inkMuted"
                             title={
                               lc.leaderAtEnd
                                 ? `高标 ${lc.leaderAtEnd.name} 峰值 ${lc.leaderAtEnd.peakPrice.toFixed(2)} → ${lc.leaderAtEnd.lastPrice.toFixed(2)}`
@@ -942,21 +943,25 @@ export function EchelonGrid({
                         ) : null}
                         {meta ? (
                           <span
-                            className="shrink-0 whitespace-nowrap text-[11px] font-medium text-inkMuted"
+                            className="shrink-0 whitespace-nowrap text-xs font-medium text-inkMuted"
                             title={`今日涨停 ${meta.latestCount} 家 · 最高 ${meta.latestMaxBoard} 板 · 活口 ${meta.latestAliveCount} · 封板率 ${Math.round(meta.latestSealRate * 100)}% · 跟踪 ${group.rows.length} 只`}
                           >
                             今日 {meta.latestCount}
                           </span>
                         ) : (
-                          <span className="shrink-0 whitespace-nowrap text-[11px] text-inkMuted">
+                          <span className="shrink-0 whitespace-nowrap text-xs text-inkMuted">
                             {group.rows.length}
                           </span>
                         )}
                       </span>
                     </span>
                     {startDate || mergeGroup ? (
-                      <span className="truncate pl-4 pr-6 text-[10px] leading-3 text-inkDim">
-                        {mergeGroup ? `合并 ${mergeGroup.boardKeys.length} 个板块` : ""}
+                      <span className="truncate pl-4 pr-6 text-[11px] leading-3 text-inkDim">
+                        {mergeGroup
+                          ? isCustomBoardKey(group.key)
+                            ? "自定义"
+                            : `合并 ${mergeGroup.boardKeys.length} 个板块`
+                          : ""}
                         {mergeGroup && startDate ? " · " : ""}
                         {startDate ? `创建于 ${startDate}` : ""}
                       </span>
@@ -988,14 +993,14 @@ export function EchelonGrid({
                           onClick={(event) =>
                             openRecognitionMenu(row, event.currentTarget)
                           }
-                          className="flex min-h-[52px] cursor-pointer flex-col justify-center border-b border-line/40 py-1.5 pl-9 pr-2 last:border-b-0 hover:bg-line/40"
+                          className="flex min-h-[58px] cursor-pointer flex-col justify-center border-b border-line/40 py-1.5 pl-9 pr-2 last:border-b-0 hover:bg-line/40"
                           title={`${row.displayName} ${row.thscode}（点击标记辨识度）`}
                         >
-                          <div className="flex min-w-0 items-center gap-1 text-xs font-medium text-ink">
+                          <div className="flex min-w-0 items-center gap-1 text-[13px] font-medium text-ink">
                             <span className="truncate">{row.displayName}</span>
                             {mark ? <RecognitionStar recognition={mark} /> : null}
                           </div>
-                          <div className="text-[10px] text-inkDim">
+                          <div className="text-[11px] text-inkDim">
                             {filter !== "all" && mark
                               ? `${mark} · ${row.thscode.slice(0, 6)}`
                               : `${
@@ -1054,10 +1059,10 @@ export function EchelonGrid({
                           className="shrink-0 border-r border-line/30"
                           style={{ width: COL_WIDTH, flex: "0 0 auto" }}
                         >
-                          <div className="flex h-14 items-center justify-center px-1 text-[10px] text-inkDim">
+                          <div className="flex h-16 items-center justify-center px-1 text-[11px] text-inkDim">
                             {stage ? (
                               <span
-                                className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium ${STAGE_CLASS[stage]}`}
+                                className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium ${STAGE_CLASS[stage]}`}
                               >
                                 {stage}
                               </span>
@@ -1105,10 +1110,10 @@ export function EchelonGrid({
             role="menu"
             aria-label="标记辨识度"
           >
-            <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium text-inkDim">
+            <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-inkDim">
               <span>辨识度类型</span>
               {recognition[menu.rowId] ? (
-                <span className="rounded bg-line px-1 py-0.5 text-[9px] font-normal text-inkMuted">
+                <span className="rounded bg-line px-1 py-0.5 text-[11px] font-normal text-inkMuted">
                   {autoMarks?.[menu.rowId] &&
                   recognition[menu.rowId] === autoMarks[menu.rowId]
                     ? "自动"
@@ -1116,7 +1121,7 @@ export function EchelonGrid({
                 </span>
               ) : null}
             </div>
-            <div className="truncate px-2 pb-1 text-[10px] text-inkDim/70">
+            <div className="truncate px-2 pb-1 text-[11px] text-inkDim/70">
               {menu.name}
             </div>
             {RECOGNITION_OPTIONS.map((option) => {
@@ -1128,7 +1133,7 @@ export function EchelonGrid({
                   role="menuitemradio"
                   aria-checked={active}
                   onClick={() => pickRecognition(option)}
-                  className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs ${
+                  className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] ${
                     active
                       ? "bg-line/80 font-medium text-ink"
                       : "text-inkMuted hover:bg-line/60 hover:text-ink"
@@ -1144,7 +1149,7 @@ export function EchelonGrid({
               <button
                 type="button"
                 onClick={() => pickRecognition(null, true)}
-                className="mt-0.5 flex w-full items-center rounded px-2 py-1.5 text-left text-xs text-inkMuted hover:bg-line/60 hover:text-ink"
+                className="mt-0.5 flex w-full items-center rounded px-2 py-1.5 text-left text-[13px] text-inkMuted hover:bg-line/60 hover:text-ink"
               >
                 恢复自动
               </button>
@@ -1153,7 +1158,7 @@ export function EchelonGrid({
               <button
                 type="button"
                 onClick={() => pickRecognition(null)}
-                className="mt-0.5 flex w-full items-center rounded px-2 py-1.5 text-left text-xs text-inkMuted hover:bg-line/60 hover:text-ink"
+                className="mt-0.5 flex w-full items-center rounded px-2 py-1.5 text-left text-[13px] text-inkMuted hover:bg-line/60 hover:text-ink"
               >
                 清除标记
               </button>

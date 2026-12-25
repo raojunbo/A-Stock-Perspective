@@ -20,10 +20,14 @@ export type BoardMergeGroup = {
   name: string;
   /** 被合并的板块实例 key（board_registry.board_key） */
   boardKeys: string[];
+  /** 永久合并：升级为独立的自定义板块，与成员板块共存且不可解除 */
+  permanent?: boolean;
 };
 
-/** 合并后的虚拟板块 key 前缀：不对应任何真实板块实例 */
+/** 临时合并（替换成员板块）的虚拟 key 前缀 */
 const MERGE_BOARD_PREFIX = "merge:";
+/** 永久合并（与成员板块共存）的自定义板块 key 前缀 */
+const CUSTOM_BOARD_PREFIX = "custom:";
 
 /** 未登录（含开发跳过鉴权）时合并配置的本地存储键 */
 export const MERGE_STORAGE_KEY = "echelon-board-merges-v1";
@@ -46,15 +50,28 @@ export function mergeBoardKey(groupKey: string): string {
   return `${MERGE_BOARD_PREFIX}${groupKey}`;
 }
 
+/** 自定义板块 key（永久合并产物，与成员板块共存） */
+export function customBoardKey(groupKey: string): string {
+  return `${CUSTOM_BOARD_PREFIX}${groupKey}`;
+}
+
 export function isMergeBoardKey(boardKey: string): boolean {
   return boardKey.startsWith(MERGE_BOARD_PREFIX);
 }
 
+export function isCustomBoardKey(boardKey: string): boolean {
+  return boardKey.startsWith(CUSTOM_BOARD_PREFIX);
+}
+
+/** 任意虚拟板块（临时合并或自定义板块） */
+export function isVirtualBoardKey(boardKey: string): boolean {
+  return isMergeBoardKey(boardKey) || isCustomBoardKey(boardKey);
+}
+
 /** 虚拟板块 key -> 合并组标识 */
 export function mergeGroupKeyOf(boardKey: string): string {
-  return isMergeBoardKey(boardKey)
-    ? boardKey.slice(MERGE_BOARD_PREFIX.length)
-    : boardKey;
+  if (isCustomBoardKey(boardKey)) return boardKey.slice(CUSTOM_BOARD_PREFIX.length);
+  return isMergeBoardKey(boardKey) ? boardKey.slice(MERGE_BOARD_PREFIX.length) : boardKey;
 }
 
 export type BoardMergeResult = {
@@ -84,6 +101,8 @@ export function applyBoardMerges(input: {
   const mergedRegistry: BoardRegistry = { ...registry };
 
   for (const merge of merges) {
+    // 永久合并是「附加板块」，不做替换，交给 applyCustomBoards
+    if (merge.permanent) continue;
     const boardKeys = [...new Set(merge.boardKeys)].filter(
       (key) => registry[key] && !usedBoardKeys.has(key)
     );
@@ -154,6 +173,94 @@ export function applyBoardMerges(input: {
   };
 }
 
+export type BoardCustomResult = {
+  registry: BoardRegistry;
+  boardStocks: BoardStockRecord[];
+  /** 生效的自定义板块 key（custom:<groupKey>） */
+  customBoardKeys: string[];
+  /** 自定义板块 key -> 合并组 */
+  customByBoardKey: Record<string, BoardMergeGroup>;
+};
+
+/**
+ * 应用永久合并：生成「独立的自定义板块」**附加**到视图上，
+ * 成员板块 A、B 保持原样（与临时合并的替换语义相反）。
+ * - 创建日期取成员中最小的 startDate（与更早的成员板块一致）；
+ * - 结束日期仅在成员全部结束时取最晚；
+ * - 成员按 thscode 去重、入池日取最早；
+ * - 成员板块已不存在时跳过，有效成员不足 2 个则整组不生效。
+ */
+export function applyCustomBoards(input: {
+  registry: BoardRegistry;
+  boardStocks: BoardStockRecord[];
+  groups?: BoardMergeGroup[];
+}): BoardCustomResult {
+  const { registry, boardStocks, groups = [] } = input;
+  const customRegistry: BoardRegistry = { ...registry };
+  const customByBoardKey: Record<string, BoardMergeGroup> = {};
+  const customBoardKeys: string[] = [];
+  /** 自定义板块 key -> (thscode -> 成员记录)，同一股票取最早入池日 */
+  const membersByCustom = new Map<string, Map<string, BoardStockRecord>>();
+
+  for (const group of groups) {
+    if (!group.permanent) continue;
+    const boardKeys = [...new Set(group.boardKeys)].filter((key) => registry[key]);
+    if (boardKeys.length < 2) continue;
+
+    const records = boardKeys.map((key) => registry[key]);
+    const earliest = [...records].sort((a, b) =>
+      a.startDate.localeCompare(b.startDate)
+    )[0];
+    const allEnded = records.every((record) => Boolean(record.endDate));
+    const endDate = allEnded
+      ? records.reduce(
+          (max, record) => (record.endDate! > max ? record.endDate! : max),
+          records[0].endDate!
+        )
+      : null;
+    const boardKey = customBoardKey(group.groupKey);
+    const record: BoardRecord = {
+      boardKey,
+      name: group.name.trim() || earliest.name,
+      startDate: earliest.startDate,
+      endDate,
+      groupedDates: [...new Set(records.flatMap((item) => item.groupedDates))].sort(),
+      createdAt: earliest.createdAt,
+      updatedAt: earliest.updatedAt,
+    };
+    customRegistry[boardKey] = record;
+    customByBoardKey[boardKey] = group;
+    customBoardKeys.push(boardKey);
+    membersByCustom.set(boardKey, new Map());
+  }
+
+  if (customBoardKeys.length === 0) {
+    return { registry, boardStocks, customBoardKeys: [], customByBoardKey: {} };
+  }
+
+  const result: BoardStockRecord[] = [...boardStocks];
+  for (const stock of boardStocks) {
+    for (const [boardKey, group] of Object.entries(customByBoardKey)) {
+      if (!group.boardKeys.includes(stock.boardKey)) continue;
+      const byCode = membersByCustom.get(boardKey)!;
+      const prev = byCode.get(stock.thscode);
+      if (!prev || stock.joinedDate < prev.joinedDate) byCode.set(stock.thscode, stock);
+    }
+  }
+  for (const [boardKey, byCode] of membersByCustom) {
+    for (const stock of byCode.values()) {
+      result.push({ ...stock, boardKey });
+    }
+  }
+
+  return {
+    registry: customRegistry,
+    boardStocks: result,
+    customBoardKeys,
+    customByBoardKey,
+  };
+}
+
 /**
  * 合并后重映射辨识度标记（key = `${boardKey}|${thscode}`）：
  * 同一股票在多个成员板块里的标记，取最强的一档。
@@ -198,6 +305,7 @@ export function normalizeMergeGroups(value: unknown): BoardMergeGroup[] {
           : createMergeGroupKey(boardKeys),
       name: typeof raw.name === "string" ? raw.name : "",
       boardKeys: [...new Set(boardKeys)],
+      permanent: raw.permanent === true,
     });
   }
   return result;

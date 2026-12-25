@@ -173,6 +173,17 @@ grant all on public.user_board_merges to service_role;
 alter table public.board_user_marks
   drop constraint if exists board_user_marks_board_key_fkey;
 
+-- 永久合并：is_permanent = true 时该组升级为独立的自定义板块
+-- 语义变化：临时合并（merge:）是替换视图（成员消失），永久合并（custom:）是附加（成员保留）
+-- 永久合并不可解除、成员锁定、仅可改名
+alter table public.user_board_merges
+  add column if not exists is_permanent boolean not null default false;
+
+-- 永久组不可删除（RLS 层拦截），update 策略保留（改名用）
+drop policy if exists "user_board_merges_delete_own" on public.user_board_merges;
+create policy "user_board_merges_delete_own" on public.user_board_merges
+  for delete using (auth.uid() = user_id and is_permanent = false);
+
 -- 用户特别关注的板块：只影响本人列表排序（关注置顶），按用户隔离
 -- 注意：不建到 board_registry 的外键，与 board_user_marks 保持一致
 create table if not exists public.board_user_favorites (

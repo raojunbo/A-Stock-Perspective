@@ -166,22 +166,22 @@ export function PowerChart({ data, title, active = true, hint }: Props) {
   return (
     <div className="border-b border-line bg-surface/30 px-4 pb-3 pt-3">
       <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
-        <p className="text-xs font-medium text-ink">{title}</p>
-        <p className="text-[10px] text-inkDim">
+        <p className="text-[13px] font-medium text-ink">{title}</p>
+        <p className="text-[11px] text-inkDim">
           {hint ??
             "每组取一只龙头，按可见周期逐日涨跌幅累乘；悬停查看当日累计涨幅"}
         </p>
       </div>
 
       {lines.length === 0 ? (
-        <div className="flex h-[280px] items-center justify-center text-xs text-inkDim">
+        <div className="flex h-[280px] items-center justify-center text-[13px] text-inkDim">
           当前周期内暂无可绘制的龙头数据
         </div>
       ) : (
         <>
           <div ref={chartElRef} className="h-[280px] w-full" />
 
-          <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-inkMuted">
+          <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-inkMuted">
             {lines.map((line, index) => (
               <span key={line.key} className="flex items-center gap-1">
                 <span

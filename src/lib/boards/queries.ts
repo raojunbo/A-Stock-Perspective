@@ -100,6 +100,8 @@ type MergeRow = {
   group_key: string;
   name: string;
   board_keys: string[] | null;
+  /** 永久合并：升级为独立的自定义板块，与成员板块共存 */
+  is_permanent: boolean | null;
 };
 
 type FavoriteRow = {
@@ -307,7 +309,10 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
       ? safeQuery<MergeRow>("user_board_merges", (from, to, withCount) =>
           supabase
             .from("user_board_merges")
-            .select("group_key, name, board_keys", withCount ? { count: "exact" } : undefined)
+            .select(
+              "group_key, name, board_keys, is_permanent",
+              withCount ? { count: "exact" } : undefined
+            )
             .eq("user_id", userId)
             .order("group_key", { ascending: true })
             .range(from, to)
@@ -426,14 +431,15 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
   };
 
   const merges: BoardMergeGroup[] = mergeRows
-    .map((row) => {
+    .map((row): BoardMergeGroup | null => {
       const boardKeys = (row.board_keys ?? []).filter((key) => registry[key]);
       if (boardKeys.length < 2) return null;
       return {
         groupKey: row.group_key || createMergeGroupKey(boardKeys),
         name: row.name,
         boardKeys,
-      } satisfies BoardMergeGroup;
+        permanent: row.is_permanent === true,
+      };
     })
     .filter((item): item is BoardMergeGroup => item !== null);
 
