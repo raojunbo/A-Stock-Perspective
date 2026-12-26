@@ -905,15 +905,14 @@ export function EchelonGrid({
               : undefined;
             const followed = isFollowedBoard(group.key, followedSet, mergeByGroupKey);
             return (
-              <section
-                key={group.key}
-                onMouseEnter={() => setHoveredGroupKey(group.key)}
-                onMouseLeave={() =>
-                  setHoveredGroupKey((prev) => (prev === group.key ? null : prev))
-                }
-                className="border-b border-line/80"
-              >
-                <div className="relative flex h-12 items-stretch bg-surface/90 hover:bg-line/80">
+              <section key={group.key} className="border-b border-line/80">
+                <div
+                  className="relative flex h-12 items-stretch bg-surface/90 hover:bg-line/80"
+                  onMouseEnter={() => setHoveredGroupKey(group.key)}
+                  onMouseLeave={() =>
+                    setHoveredGroupKey((prev) => (prev === group.key ? null : prev))
+                  }
+                >
                 <button
                   type="button"
                   onClick={() => toggleTheme(group.key)}
@@ -1053,10 +1052,6 @@ export function EchelonGrid({
               return (
                 <section
                   key={group.key}
-                  onMouseEnter={() => setHoveredGroupKey(group.key)}
-                  onMouseLeave={() =>
-                    setHoveredGroupKey((prev) => (prev === group.key ? null : prev))
-                  }
                   className="border-b border-line/80"
                 >
                   <div className="flex bg-surface/20">
