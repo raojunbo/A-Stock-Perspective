@@ -54,6 +54,10 @@ const RECOGNITION_TAG_CLASS: Record<Recognition, string> = {
 const RECOGNITION_STORAGE_KEY = "echelon-recognition-v1";
 const FAVORITES_STORAGE_KEY = "echelon-board-favorites-v1";
 const STOCK_ORDER_STORAGE_KEY = "echelon-stock-order-v1";
+/** 长按多久后股票行「浮动」，进入可拖动状态 */
+const STOCK_LONG_PRESS_MS = 320;
+/** 长按期间允许的手指/指针抖动幅度，超过则视为点击或滚动 */
+const STOCK_PRESS_MOVE_TOLERANCE = 8;
 
 /** 按用户自定义 thscode 顺序稳定排序；未记录的新股票保持原顺序排在后面 */
 function orderRowsByUser(rows: GridRow[], order?: string[]): GridRow[] {
@@ -603,12 +607,15 @@ export function EchelonGrid({
     setStockOrder(next);
   };
 
-  const persistStockOrder = (boardKey: string, orderedCodes: string[]) => {
+  const persistStockOrder = async (
+    boardKey: string,
+    orderedCodes: string[]
+  ) => {
     if (!canPersistRemote || !marksUserId || orderedCodes.length === 0) return;
     try {
       const supabase = createClient();
       const now = new Date().toISOString();
-      void supabase
+      const { error } = await supabase
         .from("board_user_stock_order")
         .upsert(
           orderedCodes.map((thscode, index) => ({
@@ -619,10 +626,8 @@ export function EchelonGrid({
             updated_at: now,
           })),
           { onConflict: "user_id,board_key,thscode" }
-        )
-        .then(({ error }) => {
-          if (error) console.warn("[stock-order] 保存股票排序失败：", error.message);
-        });
+        );
+      if (error) console.warn("[stock-order] 保存股票排序失败：", error.message);
     } catch (error) {
       console.warn(
         "[stock-order] 股票排序写入异常：",
@@ -639,10 +644,16 @@ export function EchelonGrid({
     pointerId: number;
     boardKey: string;
     thscode: string;
+    startX: number;
     startY: number;
     moved: boolean;
+    lifted: boolean;
     visibleIds: string[];
   } | null>(null);
+
+  const stockDragCleanupRef = useRef<(() => void) | null>(null);
+  const stockPressTimerRef = useRef<number | null>(null);
+  const suppressStockClickRef = useRef(false);
 
   const startStockDrag = (
     event: React.PointerEvent<HTMLElement>,
@@ -651,65 +662,125 @@ export function EchelonGrid({
     visibleRows: GridRow[]
   ) => {
     if (event.pointerType === "mouse" && event.button !== 0) return;
-    event.preventDefault();
     event.stopPropagation();
-    event.currentTarget.setPointerCapture(event.pointerId);
+    stockDragCleanupRef.current?.();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // 不支持指针捕获时仍依赖 window 监听
+    }
     stockDragRef.current = {
       pointerId: event.pointerId,
       boardKey,
       thscode: row.thscode,
+      startX: event.clientX,
       startY: event.clientY,
       moved: false,
+      lifted: false,
       visibleIds: visibleRows.map((item) => item.thscode),
     };
-  };
 
-  const moveStockDrag = (event: React.PointerEvent<HTMLElement>) => {
-    const drag = stockDragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    if (!drag.moved) {
-      if (Math.abs(event.clientY - drag.startY) < 4) return;
-      drag.moved = true;
-      setDraggingStock({ boardKey: drag.boardKey, thscode: drag.thscode });
-    }
-    const rowElements = Array.from(
-      document.querySelectorAll<HTMLElement>("[data-stock-board]")
-    ).filter((el) => el.dataset.stockBoard === drag.boardKey);
-    const others = rowElements.filter(
-      (el) => el.dataset.stockThscode !== drag.thscode
-    );
-    let insertAt = others.length;
-    for (let index = 0; index < others.length; index += 1) {
-      const rect = others[index].getBoundingClientRect();
-      if (event.clientY < rect.top + rect.height / 2) {
-        insertAt = index;
-        break;
+    const clearPressTimer = () => {
+      if (stockPressTimerRef.current !== null) {
+        window.clearTimeout(stockPressTimerRef.current);
+        stockPressTimerRef.current = null;
       }
-    }
-    const nextIds = others
-      .map((el) => el.dataset.stockThscode ?? "")
-      .filter((code) => code !== "");
-    nextIds.splice(insertAt, 0, drag.thscode);
-    if (nextIds.join("\u0000") === drag.visibleIds.join("\u0000")) return;
-    drag.visibleIds = nextIds;
-    updateStockOrder(drag.boardKey, nextIds);
+    };
+
+    const cleanup = () => {
+      clearPressTimer();
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      stockDragCleanupRef.current = null;
+    };
+
+    /** 长按生效：行「浮动」起来，此后移动指针即可拖动排序 */
+    const lift = () => {
+      const drag = stockDragRef.current;
+      if (!drag || drag.lifted) return;
+      stockPressTimerRef.current = null;
+      drag.lifted = true;
+      setDraggingStock({ boardKey: drag.boardKey, thscode: drag.thscode });
+      try {
+        navigator.vibrate?.(8);
+      } catch {
+        // 不支持振动时忽略
+      }
+    };
+
+    stockPressTimerRef.current = window.setTimeout(lift, STOCK_LONG_PRESS_MS);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const drag = stockDragRef.current;
+      if (!drag || drag.pointerId !== moveEvent.pointerId) return;
+      if (!drag.lifted) {
+        // 长按尚未生效就移动：按普通点击/滚动处理，取消本次拖拽
+        if (
+          Math.abs(moveEvent.clientX - drag.startX) > STOCK_PRESS_MOVE_TOLERANCE ||
+          Math.abs(moveEvent.clientY - drag.startY) > STOCK_PRESS_MOVE_TOLERANCE
+        ) {
+          cleanup();
+          stockDragRef.current = null;
+          suppressStockClickRef.current = true;
+          window.setTimeout(() => {
+            suppressStockClickRef.current = false;
+          }, 80);
+        }
+        return;
+      }
+      if (!drag.moved) drag.moved = true;
+      const rowElements = Array.from(
+        document.querySelectorAll<HTMLElement>("[data-stock-board]")
+      ).filter((el) => el.dataset.stockBoard === drag.boardKey);
+      const others = rowElements.filter(
+        (el) => el.dataset.stockThscode !== drag.thscode
+      );
+      let insertAt = others.length;
+      for (let index = 0; index < others.length; index += 1) {
+        const rect = others[index].getBoundingClientRect();
+        if (moveEvent.clientY < rect.top + rect.height / 2) {
+          insertAt = index;
+          break;
+        }
+      }
+      const nextIds = others
+        .map((el) => el.dataset.stockThscode ?? "")
+        .filter((code) => code !== "");
+      nextIds.splice(insertAt, 0, drag.thscode);
+      if (nextIds.join("\u0000") === drag.visibleIds.join("\u0000")) return;
+      drag.visibleIds = nextIds;
+      updateStockOrder(drag.boardKey, nextIds);
+    };
+
+    const onEnd = (endEvent: PointerEvent) => {
+      const drag = stockDragRef.current;
+      if (!drag || drag.pointerId !== endEvent.pointerId) return;
+      cleanup();
+      stockDragRef.current = null;
+      setDraggingStock(null);
+      if (!drag.lifted) return;
+      // 已长按浮动：抑制这次抬起产生的 click，避免误开辨识度菜单
+      suppressStockClickRef.current = true;
+      window.setTimeout(() => {
+        suppressStockClickRef.current = false;
+      }, 80);
+      if (!drag.moved) return;
+      const ordered = stockOrderRef.current[drag.boardKey];
+      if (ordered && ordered.length > 0) {
+        persistStockOrder(drag.boardKey, ordered);
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+    stockDragCleanupRef.current = cleanup;
   };
 
-  const endStockDrag = (event: React.PointerEvent<HTMLElement>) => {
-    const drag = stockDragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const el = event.currentTarget;
-    if (el.hasPointerCapture(event.pointerId)) {
-      el.releasePointerCapture(event.pointerId);
-    }
-    stockDragRef.current = null;
-    setDraggingStock(null);
-    if (!drag.moved) return;
-    const ordered = stockOrderRef.current[drag.boardKey];
-    if (ordered && ordered.length > 0) {
-      persistStockOrder(drag.boardKey, ordered);
-    }
-  };
+  useEffect(() => {
+    return () => stockDragCleanupRef.current?.();
+  }, []);
 
   /** 点亮/取消特别关注：合并板块的关注落到它的全部成员板块上 */
   const toggleFavorite = (groupKey: string) => {
@@ -1173,16 +1244,26 @@ export function EchelonGrid({
                           key={`${row.id}-label`}
                           data-stock-board={group.key}
                           data-stock-thscode={row.thscode}
-                          onClick={(event) =>
-                            openRecognitionMenu(row, event.currentTarget)
+                          onClick={(event) => {
+                            if (suppressStockClickRef.current) {
+                              suppressStockClickRef.current = false;
+                              return;
+                            }
+                            openRecognitionMenu(row, event.currentTarget);
+                          }}
+                          onContextMenu={(event) => {
+                            if (stockDragRef.current) event.preventDefault();
+                          }}
+                          onPointerDown={(event) =>
+                            startStockDrag(event, group.key, row, group.rows)
                           }
-                          className={`group/row relative flex min-h-[48px] cursor-pointer flex-col justify-center border-b border-line/40 py-1 pl-9 pr-6 last:border-b-0 hover:bg-line/40 ${
+                          className={`group/row relative flex min-h-[48px] cursor-pointer select-none flex-col justify-center border-b border-line/40 py-1 pl-9 pr-6 last:border-b-0 hover:bg-line/40 active:bg-line/50 ${
                             draggingStock?.boardKey === group.key &&
                             draggingStock.thscode === row.thscode
-                              ? "bg-accent/10 ring-1 ring-accent/40"
+                              ? "z-30 cursor-grabbing bg-accent/15 ring-2 ring-inset ring-accent/70"
                               : ""
                           }`}
-                          title={`${row.displayName} ${row.thscode}（点击标记辨识度）`}
+                          title={`${row.displayName} ${row.thscode}（点击标记辨识度，长按拖动调整顺序）`}
                         >
                           <div className="flex min-w-0 items-center gap-1 text-[13px] font-medium text-ink">
                             <span className="truncate">{row.displayName}</span>
@@ -1200,20 +1281,18 @@ export function EchelonGrid({
                           </div>
                           <button
                             type="button"
-                            aria-label={`拖动调整 ${row.displayName} 顺序`}
-                            title="拖动调整顺序"
+                            aria-label={`长按拖动调整 ${row.displayName} 顺序`}
+                            title="长按拖动调整顺序"
                             onClick={(event) => event.stopPropagation()}
-                            onPointerDown={(event) =>
-                              startStockDrag(event, group.key, row, group.rows)
-                            }
-                            onPointerMove={moveStockDrag}
-                            onPointerUp={endStockDrag}
-                            onPointerCancel={endStockDrag}
-                            className={`absolute right-1 top-1/2 flex h-6 w-4 -translate-y-1/2 touch-none select-none items-center justify-center rounded text-inkDim transition-opacity hover:bg-line/60 hover:text-ink [@media(hover:none)]:opacity-100 ${
+                            onPointerDown={(event) => {
+                              event.stopPropagation();
+                              startStockDrag(event, group.key, row, group.rows);
+                            }}
+                            className={`absolute right-1 top-1/2 flex h-6 w-4 -translate-y-1/2 touch-none select-none items-center justify-center rounded transition-opacity [@media(hover:none)]:opacity-100 ${
                               draggingStock?.boardKey === group.key &&
                               draggingStock.thscode === row.thscode
-                                ? "cursor-grabbing opacity-100"
-                                : "cursor-grab opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100"
+                                ? "cursor-grabbing bg-line/60 text-accent opacity-100"
+                                : "cursor-grab text-inkDim opacity-0 group-hover/row:opacity-100 hover:bg-line/60 hover:text-ink focus-visible:opacity-100"
                             }`}
                           >
                             <svg
