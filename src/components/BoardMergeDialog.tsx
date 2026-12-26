@@ -465,7 +465,7 @@ export function BoardMergeDialog({
           <div>
             <p className="text-sm font-medium text-ink">合并板块</p>
             <p className="text-xs text-inkDim">
-              普通合并只影响你自己的视图；永久合并会生成独立的自定义板块，自动跟踪成员板块股票池，也可手动添加股票
+              普通合并只影响你自己的视图；自定义板块独立存在，自动跟踪成员板块股票池，也可手动添加股票
             </p>
           </div>
           <button
@@ -525,7 +525,7 @@ export function BoardMergeDialog({
               <div className="shrink-0">
                 <SectionTitle title="临时合并" badge={`${merges.length} 组`} />
                 <p className="mt-1 text-[11px] text-inkDim">
-                  点「编辑」增减成员；点「永久合并」升级为独立的自定义板块，之后不可解除
+                  点「编辑」增减成员；点「自定义板块」可将其转为独立板块，之后不可解除
                 </p>
               </div>
               {merges.length === 0 ? (
@@ -573,13 +573,13 @@ export function BoardMergeDialog({
                               title="确认为同一板块：升级为独立的自定义板块，原板块继续保留"
                               className="rounded px-1.5 py-0.5 text-[11px] text-inkMuted hover:bg-line hover:text-ink"
                             >
-                              永久合并
+                              自定义板块
                             </button>
                           </div>
                         </div>
                         {confirmKey === group.groupKey ? (
                           <div className="mt-1 flex items-center justify-between gap-2 rounded bg-amber-500/10 px-1.5 py-1 text-[11px] text-amber-700 dark:text-amber-300">
-                            <span>永久合并后成为独立自定义板块，不可解除（之后可编辑成员/名称）</span>
+                            <span>转为自定义板块后独立存在，不可解除（之后可编辑成员/名称）</span>
                             <span className="flex shrink-0 items-center gap-1">
                               <button
                                 type="button"
@@ -674,7 +674,7 @@ export function BoardMergeDialog({
               </div>
               {customBoards.length === 0 ? (
                 <p className="rounded border border-dashed border-line px-2 py-3 text-center text-xs text-inkDim">
-                  在临时合并组上点「永久合并」可生成自定义板块
+                  在临时合并组上点「自定义板块」可转为独立板块
                 </p>
               ) : (
                 <ul className="flex shrink-0 flex-col gap-1">
@@ -844,7 +844,7 @@ export function BoardMergeDialog({
               ))}
             </div>
             <p className="shrink-0 text-[11px] text-inkDim">
-              普通合并是视图透视，只影响你自己；永久合并生成独立的自定义板块（原板块照常保留），不可解除，可追加/移出成员，成员股票自动跟踪，也可手动添加额外股票。已属于其它临时合并组的板块不出现在这里。
+              普通合并是视图透视，只影响你自己；自定义板块独立存在（原板块照常保留），不可解除，可追加/移出成员，成员股票自动跟踪，也可手动添加额外股票。已属于其它临时合并组的板块不出现在这里。
             </p>
           </div>
         </div>
