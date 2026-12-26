@@ -480,7 +480,14 @@ export function BoardMergeDialog({
         <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] overflow-hidden sm:grid-cols-[340px_minmax(0,1fr)] sm:grid-rows-[minmax(0,1fr)]">
           {/* 左栏：顶部固定为新建合并，下半为已合并组与自定义板块（行内编辑） */}
           <div className="flex min-h-0 min-w-0 flex-col overflow-hidden border-b border-line/60 sm:border-b-0 sm:border-r">
-            <div className="flex shrink-0 flex-col gap-1.5 border-b border-line/60 px-3 py-2">
+            <div className="shrink-0 border-b border-line/60 px-3 py-2">
+              <div
+                className={`flex flex-col gap-1.5 rounded border px-2 py-1.5 ${
+                  isEditing
+                    ? "border-line/60 bg-surface/60"
+                    : "border-accent/40 bg-accent/5"
+                }`}
+              >
               <SectionTitle title="新建合并" />
               <div className="flex items-center gap-2">
                 <label
@@ -518,6 +525,7 @@ export function BoardMergeDialog({
                     保存合并
                   </button>
                 </div>
+              </div>
               </div>
             </div>
 
