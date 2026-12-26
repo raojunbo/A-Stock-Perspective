@@ -249,15 +249,6 @@ export function BoardMergeDialog({
   const duplicateNewName = duplicateNameFor(newName, null);
   const duplicateEditName = duplicateNameFor(editName, editingCustomId);
 
-  /** 非编辑态行：直接把某个临时合并组的子板块移出（剩不足 2 个时整组解除） */
-  const removeMember = (group: BoardMergeGroup, boardKey: string) => {
-    onSubmit({
-      name: group.name,
-      boardKeys: group.boardKeys.filter((key) => key !== boardKey),
-      replaceGroupKey: group.groupKey,
-    });
-  };
-
   const addManualStock = (item: ManualStockInput) => {
     if (memberStockCodes.has(item.thscode)) return;
     setManualStocks((prev) =>
@@ -533,7 +524,7 @@ export function BoardMergeDialog({
               <div className="shrink-0">
                 <SectionTitle title="临时合并" badge={`${merges.length} 组`} />
                 <p className="mt-1 text-[11px] text-inkDim">
-                  点「编辑」增减成员；点「创建自定义板块」可将其转为独立板块，之后不可解除
+                  点击一行进入编辑；点「创建自定义板块」可将其转为独立板块，之后不可解除
                 </p>
               </div>
               {merges.length === 0 ? (
@@ -547,10 +538,15 @@ export function BoardMergeDialog({
                     return (
                       <li
                         key={group.groupKey}
+                        onClick={(event) => {
+                          if (active) return;
+                          if ((event.target as HTMLElement).closest("button")) return;
+                          startEdit(group);
+                        }}
                         className={`shrink-0 rounded border px-2 py-1 ${
                           active
                             ? "border-accent/40 bg-accent/5"
-                            : "border-line/60 bg-surface/60"
+                            : "cursor-pointer border-line/60 bg-surface/60 hover:border-accent/30"
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -650,18 +646,14 @@ export function BoardMergeDialog({
                         ) : (
                           <div className="mt-1 flex flex-wrap gap-1">
                             {group.boardKeys.map((key) => (
-                              <button
+                              <span
                                 key={key}
-                                type="button"
-                                onClick={() => removeMember(group, key)}
-                                title="点击移出该子板块（剩不足 2 个时整组自动解除）"
-                                className="flex items-center gap-1 rounded bg-line/60 px-1.5 py-0.5 text-[11px] text-inkMuted hover:bg-red-500/10 hover:text-red-500"
+                                className="flex items-center gap-1 rounded bg-line/50 px-1.5 py-0.5 text-[11px] text-inkMuted"
                               >
                                 <span className="max-w-[150px] truncate">
                                   {boardLabels[key] ?? key}
                                 </span>
-                                <span aria-hidden>×</span>
-                              </button>
+                              </span>
                             ))}
                           </div>
                         )}
@@ -677,7 +669,7 @@ export function BoardMergeDialog({
                   badge={`${customBoards.length} 块`}
                 />
                 <p className="mt-1 text-[11px] text-inkDim">
-                  独立数据板块，不可解除；可编辑成员（追加/移出）与额外股票
+                  点击一行进入编辑；独立数据板块，不可解除，可编辑成员（追加/移出）与额外股票
                 </p>
               </div>
               {customBoards.length === 0 ? (
@@ -695,10 +687,15 @@ export function BoardMergeDialog({
                     return (
                       <li
                         key={board.id}
+                        onClick={(event) => {
+                          if (active) return;
+                          if ((event.target as HTMLElement).closest("button")) return;
+                          startEditCustom(board);
+                        }}
                         className={`shrink-0 rounded border px-2 py-1 ${
                           active
                             ? "border-accent/40 bg-accent/5"
-                            : "border-line/60 bg-surface/60"
+                            : "cursor-pointer border-line/60 bg-surface/60 hover:border-accent/30"
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
