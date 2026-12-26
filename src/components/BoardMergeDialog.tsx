@@ -479,7 +479,7 @@ export function BoardMergeDialog({
                     : "border-accent/40 bg-accent/5"
                 }`}
               >
-              <SectionTitle title="新建合并" />
+              <SectionTitle title="新建临时合并板块" />
               <div className="flex items-center gap-2">
                 <label
                   htmlFor="merge-name"
