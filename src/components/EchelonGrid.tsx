@@ -150,11 +150,9 @@ function CellContent({
 function DataRow({
   row,
   days,
-  onOpenRecognition,
 }: {
   row: GridRow;
   days: EchelonGridData["days"];
-  onOpenRecognition: (row: GridRow, el: HTMLElement) => void;
 }) {
   return (
     <div className="flex border-b border-line/40">
@@ -170,9 +168,7 @@ function DataRow({
             style={{ width: COL_WIDTH, flex: "0 0 auto" }}
           >
             {cell ? (
-              <div onClick={(event) => onOpenRecognition(row, event.currentTarget)}>
-                <CellContent cell={cell} colors={colors} />
-              </div>
+              <CellContent cell={cell} colors={colors} />
             ) : (
               <div className="min-h-[48px]" />
             )}
@@ -1064,12 +1060,7 @@ export function EchelonGrid({
                   </div>
                   {!isCollapsed
                     ? group.rows.map((row) => (
-                        <DataRow
-                          key={row.id}
-                          row={row}
-                          days={days}
-                          onOpenRecognition={openRecognitionMenu}
-                        />
+                        <DataRow key={row.id} row={row} days={days} />
                       ))
                     : null}
                   {groupIndex < sortedGroups.length - 1 ? (
