@@ -522,7 +522,7 @@ export function BoardMergeDialog({
 
             <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-2">
               <div className="shrink-0">
-                <SectionTitle title="临时合并" badge={`${merges.length} 组`} />
+                <SectionTitle title="临时合并板块" badge={`${merges.length} 组`} />
                 <p className="mt-1 text-[11px] text-inkDim">
                   点击一行进入编辑；点「创建自定义板块」可将其转为独立板块，之后不可解除
                 </p>
@@ -674,7 +674,7 @@ export function BoardMergeDialog({
               </div>
               {customBoards.length === 0 ? (
                 <p className="rounded border border-dashed border-line px-2 py-3 text-center text-xs text-inkDim">
-                  在临时合并组上点「创建自定义板块」可转为独立板块
+                  在临时合并板块上点「创建自定义板块」可转为独立板块
                 </p>
               ) : (
                 <ul className="flex shrink-0 flex-col gap-1">
@@ -849,7 +849,7 @@ export function BoardMergeDialog({
               ))}
             </div>
             <p className="shrink-0 text-[11px] text-inkDim">
-              普通合并是视图透视，只影响你自己；自定义板块独立存在（原板块照常保留），不可解除，可追加/移出成员，成员股票自动跟踪，也可手动添加额外股票。已属于其它临时合并组的板块不出现在这里。
+              普通合并是视图透视，只影响你自己；自定义板块独立存在（原板块照常保留），不可解除，可追加/移出成员，成员股票自动跟踪，也可手动添加额外股票。已属于其它临时合并板块的板块不出现在这里。
             </p>
           </div>
         </div>
