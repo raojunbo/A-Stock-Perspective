@@ -486,7 +486,7 @@ export type CellColorClass = {
   subFg?: string;
 };
 
-/** 非涨跌停的涨幅/跌幅五档：由浅到深（浅色主题实色，深色主题同色叠加），基准色 #9C0C0C / #0C9C4E */
+/** 涨幅/跌幅五档：由浅到深（浅色主题实色，深色主题同色叠加），基准色 #9C0C0C / #0C9C4E；涨停/跌停并入最深档 */
 const UP_TIER_STYLES: CellColorClass[] = [
   { bg: "bg-[#EFD8D8] dark:bg-[#9C0C0C]/20" },
   { bg: "bg-[#DDACAC] dark:bg-[#9C0C0C]/32" },
@@ -523,27 +523,19 @@ function limitMagnitude(thscode: string): number {
   return thscode.startsWith("30") || thscode.startsWith("68") ? 20 : 10;
 }
 
-/** 按涨跌幅占涨跌停幅度的比例分 5 档（1 = 最浅，5 = 最深） */
+/** 按涨跌幅占涨跌停幅度的比例分 5 档（四舍五入；1 = 最浅，5 = 最深） */
 function changeTier(changePct: number, thscode: string): number {
   const limit = limitMagnitude(thscode);
   const ratio = Math.min(1, Math.abs(changePct) / limit);
-  return Math.min(5, Math.max(1, Math.ceil(ratio * 5)));
+  return Math.min(5, Math.max(1, Math.round(ratio * 5)));
 }
 
 export function cellColorClass(cell: CellDisplay): CellColorClass {
   if (cell.isLimitUp) {
-    return {
-      bg: "bg-[#9C0C0C]",
-      fg: "text-white",
-      subFg: "text-red-100",
-    };
+    return UP_TIER_STYLES[UP_TIER_STYLES.length - 1];
   }
   if (cell.isLimitDown) {
-    return {
-      bg: "bg-[#0C9C4E]",
-      fg: "text-white",
-      subFg: "text-emerald-50",
-    };
+    return DOWN_TIER_STYLES[DOWN_TIER_STYLES.length - 1];
   }
   if (cell.changePct > 0) {
     return UP_TIER_STYLES[changeTier(cell.changePct, cell.thscode) - 1];
