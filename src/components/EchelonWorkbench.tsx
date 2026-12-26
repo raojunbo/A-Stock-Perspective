@@ -68,7 +68,7 @@ type Props = {
   initialFavorites?: string[];
 };
 
-type FilterMode = "all" | "recognition" | "branch";
+type FilterMode = "all" | "recognition";
 /** 按板块内最高连板筛选 */
 type HeightFilter = "all" | "le2" | "le3" | "ge3";
 
@@ -89,7 +89,6 @@ function matchHeight(maxBoard: number, filter: HeightFilter): boolean {
 const FILTER_OPTIONS: { id: FilterMode; label: string }[] = [
   { id: "all", label: "全部" },
   { id: "recognition", label: "辨识度" },
-  { id: "branch", label: "分支龙头" },
 ];
 
 

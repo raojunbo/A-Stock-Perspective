@@ -222,8 +222,8 @@ type Props = {
   themeLifecycles?: ThemeLifecycle[];
   /** reason -> date -> 周期阶段（由盘后融合作业生成） */
   themeStages?: Map<string, Map<string, ThemeStageLabel>>;
-  /** 过滤维度：全部 / 有辨识度标记 / 仅总龙头与板块龙 */
-  filter?: "all" | "recognition" | "branch";
+  /** 过滤维度：全部 / 有辨识度标记 */
+  filter?: "all" | "recognition";
   /** 融合产物：板块汇总（今日涨停家数 / 指标 tooltip） */
   boardMeta?: Record<string, BoardMetaSummary>;
   /** 是否在表格上方展示周期演变图 */
@@ -405,11 +405,7 @@ export function EchelonGrid({
 
   const groups = useMemo(() => {
     if (filter === "all") return themeGroups;
-    const keep = (row: GridRow) => {
-      const mark = recognition[row.id];
-      if (!mark) return false;
-      return filter === "branch" ? mark === "总龙头" || mark === "板块龙" : true;
-    };
+    const keep = (row: GridRow) => Boolean(recognition[row.id]);
     return themeGroups
       .map((group) => ({
         key: group.key,
@@ -881,9 +877,7 @@ export function EchelonGrid({
       >
         {filter !== "all" && groups.length === 0 ? (
           <div className="flex-1 px-6 py-16 text-center">
-            <p className="text-[15px] text-inkMuted">
-              {filter === "branch" ? "暂无龙头类标记" : "暂无辨识度标记"}
-            </p>
+            <p className="text-[15px] text-inkMuted">暂无辨识度标记</p>
             <p className="mt-2 text-[13px] text-inkDim">
               将筛选切回「全部」，点击股票即可标记总龙头 / 板块龙 / 卡位龙1～3。
             </p>
