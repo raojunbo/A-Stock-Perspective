@@ -559,6 +559,14 @@ export function BoardMergeDialog({
                             </button>
                             <button
                               type="button"
+                              onClick={() => setConfirmKey(group.groupKey)}
+                              title="确认为同一板块：升级为独立的自定义板块，原板块继续保留"
+                              className="rounded px-1.5 py-0.5 text-[11px] text-accent hover:bg-accent/10"
+                            >
+                              创建自定义板块
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => {
                                 if (active) cancelEdit();
                                 onDelete(group.groupKey);
@@ -566,14 +574,6 @@ export function BoardMergeDialog({
                               className="rounded px-1.5 py-0.5 text-[11px] text-red-500 hover:bg-red-500/10"
                             >
                               解除
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmKey(group.groupKey)}
-                              title="确认为同一板块：升级为独立的自定义板块，原板块继续保留"
-                              className="rounded px-1.5 py-0.5 text-[11px] text-accent hover:bg-accent/10"
-                            >
-                              创建自定义板块
                             </button>
                           </div>
                         </div>
