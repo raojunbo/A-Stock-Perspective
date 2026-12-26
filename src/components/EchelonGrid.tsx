@@ -232,7 +232,7 @@ type Props = {
   autoMarks?: Record<string, Recognition>;
   /** 当前登录用户 id；无用户时降级为本地 localStorage */
   marksUserId?: string | null;
-  /** 当前用户的板块合并组：用于在板块标题上标注合并来源 */
+  /** 板块分组展示适配组：临时合并组（merge:）+ 自定义板块展示适配组（custom:），用于标注来源 */
   merges?: BoardMergeGroup[];
   /** 当前用户特别关注的板块 key（用于列表置顶）；无用户时降级为本地 localStorage */
   initialFavorites?: string[];

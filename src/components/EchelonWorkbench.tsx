@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EchelonGrid } from "@/components/EchelonGrid";
 import { BoardMergeDialog, type MergeCandidate } from "@/components/BoardMergeDialog";
 import { buildEchelonGrid } from "@/lib/echelon";
@@ -16,11 +16,19 @@ import { formatBoardLabel } from "@/lib/board-label";
 import {
   applyBoardMerges,
   applyCustomBoards,
+  buildCustomBoardStockUnion,
+  buildStockOptions,
   createMergeGroupKey,
+  customBoardKey,
+  CUSTOM_BOARDS_STORAGE_KEY,
+  mergeCustomBoardStocks,
   MERGE_STORAGE_KEY,
   normalizeMergeGroups,
   remapRecognition,
   type BoardMergeGroup,
+  type CustomBoardStockRecord,
+  type ManualStockInput,
+  type UserCustomBoard,
 } from "@/lib/board-merge";
 import { buildSnapshotFromBoardData } from "@/lib/board-snapshot";
 import { createClient } from "@/lib/supabase/client";
@@ -50,8 +58,12 @@ type Props = {
   initialMarks?: Record<string, Recognition>;
   autoMarks?: Record<string, Recognition>;
   marksUserId?: string | null;
-  /** 当前用户的板块合并组（登录用户来自库，未登录来自 localStorage） */
+  /** 当前用户的临时板块合并组（登录用户来自库，未登录来自 localStorage） */
   initialMerges?: BoardMergeGroup[];
+  /** 当前用户的自定义板块定义（独立数据表；未登录时来自 localStorage） */
+  initialCustomBoards?: UserCustomBoard[];
+  /** 自定义板块自己的股票池（含 member / manual 来源） */
+  initialCustomBoardStocks?: CustomBoardStockRecord[];
   /** 当前用户特别关注的板块 key（登录用户来自库，未登录来自 localStorage） */
   initialFavorites?: string[];
 };
@@ -91,6 +103,8 @@ export function EchelonWorkbench({
   autoMarks,
   marksUserId,
   initialMerges,
+  initialCustomBoards,
+  initialCustomBoardStocks,
   initialFavorites,
 }: Props) {
   const [presetId, setPresetId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
@@ -99,6 +113,12 @@ export function EchelonWorkbench({
   const [showPower, setShowPower] = useState(false);
   const [mergeOpen, setMergeOpen] = useState(false);
   const [merges, setMerges] = useState<BoardMergeGroup[]>(() => initialMerges ?? []);
+  const [customBoards, setCustomBoards] = useState<UserCustomBoard[]>(
+    () => initialCustomBoards ?? []
+  );
+  const [customBoardStocks, setCustomBoardStocks] = useState<
+    CustomBoardStockRecord[]
+  >(() => initialCustomBoardStocks ?? []);
 
   useEffect(() => {
     setPresetId(loadTimeRangePreset());
@@ -107,18 +127,102 @@ export function EchelonWorkbench({
 
   /** 登录用户合并配置落库；未登录（含开发跳过鉴权）落 localStorage */
   const canPersistMerges = Boolean(marksUserId && isSupabaseConfigured());
+  const localHydratedRef = useRef(false);
 
   useEffect(() => {
-    if (canPersistMerges) return;
+    if (canPersistMerges || localHydratedRef.current) return;
+    localHydratedRef.current = true;
     try {
+      const customRaw = window.localStorage.getItem(CUSTOM_BOARDS_STORAGE_KEY);
+      if (customRaw) {
+        const parsed = JSON.parse(customRaw) as {
+          boards?: UserCustomBoard[];
+          stocks?: CustomBoardStockRecord[];
+        };
+        if (Array.isArray(parsed.boards)) {
+          setCustomBoards(
+            parsed.boards
+              .filter(
+                (board) =>
+                  board &&
+                  typeof board.id === "string" &&
+                  typeof board.boardKey === "string" &&
+                  Array.isArray(board.memberBoardKeys) &&
+                  board.memberBoardKeys.length >= 2
+              )
+              .map((board) => ({
+                id: board.id,
+                boardKey: board.boardKey,
+                name: typeof board.name === "string" ? board.name : "",
+                memberBoardKeys: [...new Set(board.memberBoardKeys)],
+                createdAt: board.createdAt ?? new Date().toISOString(),
+                updatedAt: board.updatedAt ?? new Date().toISOString(),
+              }))
+          );
+        }
+        if (Array.isArray(parsed.stocks)) {
+          setCustomBoardStocks(
+            parsed.stocks
+              .filter(
+                (stock) =>
+                  stock &&
+                  typeof stock.boardKey === "string" &&
+                  typeof stock.thscode === "string"
+              )
+              .map((stock) => ({
+                ...stock,
+                ticker: stock.ticker ?? "",
+                joinedDate: stock.joinedDate ?? "",
+                source: stock.source === "manual" ? "manual" : "member",
+              }))
+          );
+        }
+      }
+
       const raw = window.localStorage.getItem(MERGE_STORAGE_KEY);
-      if (!raw) return;
-      const local = normalizeMergeGroups(JSON.parse(raw));
-      if (local.length > 0) setMerges(local);
+      if (raw) {
+        const local = normalizeMergeGroups(JSON.parse(raw));
+        const temp = local.filter((item) => !item.permanent);
+        const legacyPermanent = local.filter((item) => item.permanent);
+        if (temp.length > 0) setMerges(temp);
+        if (legacyPermanent.length > 0) {
+          const now = new Date().toISOString();
+          const migratedBoards: UserCustomBoard[] = [];
+          const migratedStocks: CustomBoardStockRecord[] = [];
+          for (const group of legacyPermanent) {
+            const boardKey = customBoardKey(group.groupKey);
+            migratedBoards.push({
+              id: `legacy-${group.groupKey}`,
+              boardKey,
+              name: group.name,
+              memberBoardKeys: [...new Set(group.boardKeys)],
+              createdAt: now,
+              updatedAt: now,
+            });
+            migratedStocks.push(
+              ...buildCustomBoardStockUnion({
+                baseBoardStocks: boardStocks ?? [],
+                memberBoardKeys: group.boardKeys,
+                targetBoardKey: boardKey,
+              })
+            );
+          }
+          setCustomBoards((prev) => {
+            const existing = new Set(prev.map((board) => board.boardKey));
+            const add = migratedBoards.filter((board) => !existing.has(board.boardKey));
+            return add.length > 0 ? [...prev, ...add] : prev;
+          });
+          setCustomBoardStocks((prev) => {
+            const existing = new Set(prev.map((stock) => stock.boardKey));
+            const add = migratedStocks.filter((stock) => !existing.has(stock.boardKey));
+            return add.length > 0 ? [...prev, ...add] : prev;
+          });
+        }
+      }
     } catch {
       // 本地合并配置损坏时忽略
     }
-  }, [canPersistMerges]);
+  }, [canPersistMerges, boardStocks]);
 
   useEffect(() => {
     if (canPersistMerges) return;
@@ -129,10 +233,20 @@ export function EchelonWorkbench({
     }
   }, [merges, canPersistMerges]);
 
+  useEffect(() => {
+    if (canPersistMerges) return;
+    try {
+      window.localStorage.setItem(
+        CUSTOM_BOARDS_STORAGE_KEY,
+        JSON.stringify({ boards: customBoards, stocks: customBoardStocks })
+      );
+    } catch {
+      // 隐私模式等无法写入时忽略
+    }
+  }, [customBoards, customBoardStocks, canPersistMerges]);
+
   const deleteMerge = useCallback(
     (groupKey: string) => {
-      // 永久合并已升级为独立板块，不提供解除
-      if (merges.find((item) => item.groupKey === groupKey)?.permanent) return;
       setMerges((prev) => prev.filter((item) => item.groupKey !== groupKey));
       if (!canPersistMerges || !marksUserId) return;
       try {
@@ -152,7 +266,7 @@ export function EchelonWorkbench({
         );
       }
     },
-    [canPersistMerges, marksUserId, merges]
+    [canPersistMerges, marksUserId]
   );
 
   /** 落库一条合并组（未登录时由 localStorage 副作用负责持久化） */
@@ -169,7 +283,6 @@ export function EchelonWorkbench({
               group_key: group.groupKey,
               name: group.name,
               board_keys: group.boardKeys,
-              is_permanent: group.permanent ?? false,
               updated_at: new Date().toISOString(),
             },
             { onConflict: "user_id,group_key" }
@@ -189,21 +302,13 @@ export function EchelonWorkbench({
 
   const saveMerge = useCallback(
     (input: { name: string; boardKeys: string[]; replaceGroupKey?: string }) => {
-      const target = input.replaceGroupKey
-        ? merges.find((item) => item.groupKey === input.replaceGroupKey)
-        : undefined;
-      // 永久板块的成员已锁定：只接受改名，成员沿用原样、标识不变
-      const boardKeys = target?.permanent
-        ? target.boardKeys
-        : [...new Set(input.boardKeys)];
+      const boardKeys = [...new Set(input.boardKeys)];
       // 成员不足 2 个：编辑时把子板块点光了，等同解除该组
       if (boardKeys.length < 2) {
         if (input.replaceGroupKey) deleteMerge(input.replaceGroupKey);
         return;
       }
-      const groupKey = target?.permanent
-        ? target.groupKey
-        : createMergeGroupKey(boardKeys);
+      const groupKey = createMergeGroupKey(boardKeys);
       const earliest = Object.values(boardRegistry ?? {})
         .filter((record) => boardKeys.includes(record.boardKey))
         .sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
@@ -211,7 +316,6 @@ export function EchelonWorkbench({
         groupKey,
         name: input.name.trim() || earliest?.name || boardKeys[0],
         boardKeys,
-        permanent: target?.permanent ?? false,
       };
       setMerges((prev) => [
         ...prev.filter(
@@ -220,37 +324,102 @@ export function EchelonWorkbench({
         ),
         group,
       ]);
-      // 成员变了会换 groupKey，旧记录需要删掉（永久板块 key 不变，不会走到这里）
       if (input.replaceGroupKey && input.replaceGroupKey !== groupKey) {
         deleteMerge(input.replaceGroupKey);
       }
       persistMergeSave(group);
     },
-    [boardRegistry, deleteMerge, merges, persistMergeSave]
+    [boardRegistry, deleteMerge, persistMergeSave]
   );
 
-  /** 永久合并：把合并组升级为独立的自定义板块（成员锁定、不可解除） */
+  /** 永久合并：把临时合并组升级为独立的自定义板块（独立数据表，不可解除） */
   const makePermanent = useCallback(
     (groupKey: string) => {
-      setMerges((prev) =>
-        prev.map((item) =>
-          item.groupKey === groupKey ? { ...item, permanent: true } : item
-        )
+      const group = merges.find((item) => item.groupKey === groupKey);
+      if (!group) return;
+      const id =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const boardKey = customBoardKey(id);
+      const now = new Date().toISOString();
+      const memberBoardKeys = [...new Set(group.boardKeys)];
+      const earliest = Object.values(boardRegistry ?? {})
+        .filter((record) => memberBoardKeys.includes(record.boardKey))
+        .sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
+      const board: UserCustomBoard = {
+        id,
+        boardKey,
+        name: group.name.trim() || earliest?.name || memberBoardKeys[0],
+        memberBoardKeys,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const unionStocks = buildCustomBoardStockUnion({
+        baseBoardStocks: boardStocks ?? [],
+        memberBoardKeys,
+        targetBoardKey: boardKey,
+      });
+      setMerges((prev) => prev.filter((item) => item.groupKey !== groupKey));
+      setCustomBoards((prev) =>
+        prev.some((item) => item.boardKey === boardKey) ? prev : [...prev, board]
       );
+      setCustomBoardStocks((prev) => [
+        ...prev.filter((stock) => stock.boardKey !== boardKey),
+        ...unionStocks,
+      ]);
+
       if (!canPersistMerges || !marksUserId) return;
       try {
         const supabase = createClient();
         void supabase
-          .from("user_board_merges")
-          .update({ is_permanent: true, updated_at: new Date().toISOString() })
-          .eq("user_id", marksUserId)
-          .eq("group_key", groupKey)
-          .then(({ error }) => {
-            if (!error) return;
-            console.warn("[merges] 永久合并写入失败：", error.message);
-            setMerges((prev) =>
+          .rpc("promote_merge_to_custom_board", {
+            p_group_key: groupKey,
+            p_id: id,
+            p_name: board.name,
+          })
+          .then(({ data, error }) => {
+            if (error) {
+              console.warn("[merges] 永久合并写入失败：", error.message);
+              setCustomBoards((prev) =>
+                prev.filter((item) => item.boardKey !== boardKey)
+              );
+              setCustomBoardStocks((prev) =>
+                prev.filter((stock) => stock.boardKey !== boardKey)
+              );
+              setMerges((prev) =>
+                prev.some((item) => item.groupKey === groupKey)
+                  ? prev
+                  : [...prev, group]
+              );
+              return;
+            }
+            const row = (Array.isArray(data) ? data[0] : data) as
+              | {
+                  id?: string;
+                  board_key?: string;
+                  name?: string;
+                  member_board_keys?: string[] | null;
+                  created_at?: string;
+                  updated_at?: string;
+                }
+              | null;
+            if (!row) return;
+            setCustomBoards((prev) =>
               prev.map((item) =>
-                item.groupKey === groupKey ? { ...item, permanent: false } : item
+                item.boardKey === boardKey
+                  ? {
+                      ...item,
+                      id: row.id ?? item.id,
+                      boardKey: row.board_key ?? item.boardKey,
+                      name: row.name ?? item.name,
+                      memberBoardKeys: Array.isArray(row.member_board_keys)
+                        ? [...new Set(row.member_board_keys)]
+                        : item.memberBoardKeys,
+                      createdAt: row.created_at ?? item.createdAt,
+                      updatedAt: row.updated_at ?? item.updatedAt,
+                    }
+                  : item
               )
             );
           });
@@ -261,10 +430,114 @@ export function EchelonWorkbench({
         );
       }
     },
-    [canPersistMerges, marksUserId]
+    [boardRegistry, boardStocks, canPersistMerges, marksUserId, merges]
   );
 
-  /** 临时合并 = 替换成员板块；永久合并 = 附加一块独立的自定义板块 */
+  /** 保存自定义板块：名称 + 成员 + 手动股票集合（成员并集自动重建，手动股票独立保留） */
+  const updateCustomBoard = useCallback(
+    (input: {
+      id: string;
+      name: string;
+      memberBoardKeys: string[];
+      manualStocks: ManualStockInput[];
+    }) => {
+      const target = customBoards.find((item) => item.id === input.id);
+      if (!target) return;
+      const memberBoardKeys = [...new Set(input.memberBoardKeys)];
+      if (memberBoardKeys.length < 2) return;
+      const earliest = Object.values(boardRegistry ?? {})
+        .filter((record) => memberBoardKeys.includes(record.boardKey))
+        .sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
+      const name = input.name.trim() || earliest?.name || target.name;
+      const now = new Date().toISOString();
+      const memberStocks = buildCustomBoardStockUnion({
+        baseBoardStocks: boardStocks ?? [],
+        memberBoardKeys,
+        targetBoardKey: target.boardKey,
+      });
+      const nextStocks = mergeCustomBoardStocks({
+        memberStocks,
+        manualStocks: input.manualStocks,
+        targetBoardKey: target.boardKey,
+      });
+      const prevStocks = customBoardStocks.filter(
+        (stock) => stock.boardKey === target.boardKey
+      );
+      setCustomBoards((prev) =>
+        prev.map((item) =>
+          item.id === input.id
+            ? { ...item, name, memberBoardKeys, updatedAt: now }
+            : item
+        )
+      );
+      setCustomBoardStocks((prev) => [
+        ...prev.filter((stock) => stock.boardKey !== target.boardKey),
+        ...nextStocks,
+      ]);
+
+      if (!canPersistMerges || !marksUserId) return;
+      try {
+        const supabase = createClient();
+        void supabase
+          .rpc("save_custom_board", {
+            p_id: input.id,
+            p_name: name,
+            p_member_board_keys: memberBoardKeys,
+            p_manual_stocks: input.manualStocks,
+          })
+          .then(({ data, error }) => {
+            if (error) {
+              console.warn("[custom] 保存自定义板块失败：", error.message);
+              setCustomBoards((prev) =>
+                prev.map((item) => (item.id === input.id ? target : item))
+              );
+              setCustomBoardStocks((prev) => [
+                ...prev.filter((stock) => stock.boardKey !== target.boardKey),
+                ...prevStocks,
+              ]);
+              return;
+            }
+            const row = (Array.isArray(data) ? data[0] : data) as
+              | {
+                  name?: string;
+                  member_board_keys?: string[] | null;
+                  updated_at?: string;
+                }
+              | null;
+            if (!row) return;
+            setCustomBoards((prev) =>
+              prev.map((item) =>
+                item.id === input.id
+                  ? {
+                      ...item,
+                      name: row.name ?? item.name,
+                      memberBoardKeys: Array.isArray(row.member_board_keys)
+                        ? [...new Set(row.member_board_keys)]
+                        : item.memberBoardKeys,
+                      updatedAt: row.updated_at ?? item.updatedAt,
+                    }
+                  : item
+              )
+            );
+          });
+      } catch (error) {
+        console.warn(
+          "[custom] 保存自定义板块异常：",
+          error instanceof Error ? error.message : error
+        );
+      }
+    },
+    [
+      boardRegistry,
+      boardStocks,
+      canPersistMerges,
+      customBoardStocks,
+      customBoards,
+      marksUserId,
+    ]
+  );
+
+  /** 临时合并 = 替换成员板块；自定义板块 = 独立数据表附加到视图并保留成员板块 */
   const merged = useMemo(
     () =>
       applyBoardMerges({
@@ -277,11 +550,21 @@ export function EchelonWorkbench({
   const custom = useMemo(
     () =>
       applyCustomBoards({
+        baseRegistry: boardRegistry ?? {},
         registry: merged.registry,
         boardStocks: merged.boardStocks,
-        groups: merges,
+        customBoards,
+        customBoardStocks,
       }),
-    [merged, merges]
+    [boardRegistry, merged, customBoards, customBoardStocks]
+  );
+  const displayGroups = useMemo(
+    () => [...merges, ...Object.values(custom.customByBoardKey)],
+    [merges, custom.customByBoardKey]
+  );
+  const stockOptions = useMemo(
+    () => buildStockOptions(boardStocks ?? []),
+    [boardStocks]
   );
   const hasMerge = merged.merges.length > 0 || custom.customBoardKeys.length > 0;
 
@@ -584,7 +867,15 @@ export function EchelonWorkbench({
         <EchelonGrid
           // 合并组变化即视为换了一套视图：重建网格，让标记/折叠状态按合并后的 key 重新初始化
           key={
-            [...merges.map((item) => item.groupKey)].sort().join(";") || "none"
+            [
+              ...merges.map((item) => item.groupKey),
+              ...customBoards.map(
+                (item) =>
+                  `${item.id}:${item.name}:${item.memberBoardKeys.join(",")}`
+              ),
+            ]
+              .sort()
+              .join(";") || "none"
           }
           data={gridData}
           themeLifecycles={lifecycles}
@@ -595,7 +886,7 @@ export function EchelonWorkbench({
           initialMarks={viewMarks}
           autoMarks={viewAutoMarks}
           marksUserId={marksUserId}
-          merges={merges}
+          merges={displayGroups}
           initialFavorites={initialFavorites}
         />
       )}
@@ -603,12 +894,19 @@ export function EchelonWorkbench({
       {mergeOpen ? (
         <BoardMergeDialog
           merges={merges}
+          customBoards={customBoards}
+          customBoardStocks={customBoardStocks}
+          stockOptions={stockOptions}
+          latestTradeDate={
+            viewSnapshot.days[viewSnapshot.days.length - 1]?.date ?? ""
+          }
           candidates={mergeCandidates}
           boardLabels={boardLabels}
           onClose={() => setMergeOpen(false)}
           onSubmit={saveMerge}
           onDelete={deleteMerge}
           onMakePermanent={makePermanent}
+          onUpdateCustomBoard={updateCustomBoard}
         />
       ) : null}
     </div>

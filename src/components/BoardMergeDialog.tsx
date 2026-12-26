@@ -1,7 +1,14 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import type { BoardMergeGroup } from "@/lib/board-merge";
+import type {
+  BoardMergeGroup,
+  CustomBoardStockRecord,
+  ManualStockInput,
+  StockOption,
+  UserCustomBoard,
+} from "@/lib/board-merge";
+import { normalizeThscodeInput } from "@/lib/stock-code";
 
 export type MergeCandidate = {
   boardKey: string;
@@ -34,7 +41,16 @@ function SectionTitle({ title, badge }: { title: string; badge?: string }) {
 }
 
 type Props = {
+  /** 临时合并组（普通合并 = 视图透视） */
   merges: BoardMergeGroup[];
+  /** 独立的自定义板块（永久合并产物） */
+  customBoards: UserCustomBoard[];
+  /** 自定义板块自己的股票池（用于回显手动股票） */
+  customBoardStocks: CustomBoardStockRecord[];
+  /** 可搜索的已有跟踪股票（名称/代码/最早入池日） */
+  stockOptions: StockOption[];
+  /** 当前快照最新交易日，按代码手动加股票时作为入池日 */
+  latestTradeDate: string;
   /** 全部板块（含已合并的，靠 groupKey 区分） */
   candidates: MergeCandidate[];
   /** boardKey -> 展示名，用于展示组内成员 */
@@ -43,36 +59,55 @@ type Props = {
   /** boardKeys 少于 2 个且带 replaceGroupKey 时表示解除该组 */
   onSubmit: (input: { name: string; boardKeys: string[]; replaceGroupKey?: string }) => void;
   onDelete: (groupKey: string) => void;
-  /** 永久合并：升级为独立的自定义板块（不可解除、仅可改名） */
+  /** 永久合并：升级为独立的自定义板块（不可解除、可编辑成员/名称/手动股票） */
   onMakePermanent: (groupKey: string) => void;
+  /** 保存自定义板块：名称 + 成员 + 手动股票集合 */
+  onUpdateCustomBoard: (input: {
+    id: string;
+    name: string;
+    memberBoardKeys: string[];
+    manualStocks: ManualStockInput[];
+  }) => void;
 };
 
 /**
  * 用户级板块合并入口（左右两栏）：
- * - 左栏：已合并的组（可编辑/解除/点掉子板块）+ 新建/编辑区的组名与已选
+ * - 左栏：新建/编辑区 + 临时合并组 + 自定义板块
  * - 右栏：搜索板块并勾选
  */
 export function BoardMergeDialog({
   merges,
+  customBoards,
+  customBoardStocks,
+  stockOptions,
+  latestTradeDate,
   candidates,
   boardLabels,
   onClose,
   onSubmit,
   onDelete,
   onMakePermanent,
+  onUpdateCustomBoard,
 }: Props) {
   const [keyword, setKeyword] = useState("");
   const [picked, setPicked] = useState<string[]>([]);
   const [name, setName] = useState("");
   const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editingCustomId, setEditingCustomId] = useState<string | null>(null);
+  const [manualStocks, setManualStocks] = useState<ManualStockInput[]>([]);
+  const [stockKeyword, setStockKeyword] = useState("");
+  const [codeInput, setCodeInput] = useState("");
+  const [codeName, setCodeName] = useState("");
   /** 待二次确认「永久合并」的组 */
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
 
   const editing = editingKey
     ? merges.find((item) => item.groupKey === editingKey)
     : undefined;
-  /** 永久板块的成员已锁定，只能改名 */
-  const editingPermanent = editing?.permanent === true;
+  const editingCustom = editingCustomId
+    ? customBoards.find((item) => item.id === editingCustomId)
+    : undefined;
+  const isEditing = Boolean(editing || editingCustom);
 
   const candidateByKey = useMemo(() => {
     const map = new Map<string, MergeCandidate>();
@@ -83,13 +118,13 @@ export function BoardMergeDialog({
   const visible = useMemo(() => {
     const text = keyword.trim().toLowerCase();
     return candidates.filter((item) => {
-      // 已被其它合并组占用的板块不参与本次选择
-      if (item.groupKey && item.groupKey !== editingKey) return false;
+      // 编辑自定义板块时可加任意系统板块；临时合并仍排除其他合并组占用的板块
+      if (!editingCustom && item.groupKey && item.groupKey !== editingKey) return false;
       return text ? item.label.toLowerCase().includes(text) : true;
     });
-  }, [candidates, keyword, editingKey]);
+  }, [candidates, keyword, editingKey, editingCustom]);
 
-  /** 右栏按月份分组：同一月份一行三个板块，月份倒序 */
+  /** 右栏按月份分组：同一月份一行四个板块，月份倒序 */
   const monthGroups = useMemo(() => {
     const map = new Map<string, MergeCandidate[]>();
     for (const item of visible) {
@@ -101,12 +136,41 @@ export function BoardMergeDialog({
     return [...map.entries()].sort((a, b) => b[0].localeCompare(a[0]));
   }, [visible]);
 
+  /** 当前编辑自定义板块里由成员板块自动带来的股票代码（不可再手动重复添加） */
+  const memberStockCodes = useMemo(() => {
+    const codes = new Set<string>();
+    if (!editingCustom) return codes;
+    for (const stock of customBoardStocks) {
+      if (stock.boardKey === editingCustom.boardKey && stock.source === "member") {
+        codes.add(stock.thscode);
+      }
+    }
+    return codes;
+  }, [customBoardStocks, editingCustom]);
+
+  const stockMatches = useMemo(() => {
+    const text = stockKeyword.trim().toLowerCase();
+    if (!text || !editingCustom) return [];
+    return stockOptions
+      .filter(
+        (option) =>
+          option.name.toLowerCase().includes(text) ||
+          option.ticker.toLowerCase().includes(text) ||
+          option.thscode.toLowerCase().includes(text)
+      )
+      .slice(0, 8);
+  }, [editingCustom, stockKeyword, stockOptions]);
+
+  const parsedCode = normalizeThscodeInput(codeInput);
+  const codeDisabled =
+    !parsedCode ||
+    memberStockCodes.has(parsedCode) ||
+    manualStocks.some((stock) => stock.thscode === parsedCode);
+
   const labelOf = (boardKey: string) =>
     candidateByKey.get(boardKey)?.label ?? boardLabels[boardKey] ?? boardKey;
 
   const toggle = (boardKey: string) => {
-    // 改名态下成员锁定
-    if (editingPermanent) return;
     setPicked((prev) =>
       prev.includes(boardKey)
         ? prev.filter((key) => key !== boardKey)
@@ -116,29 +180,67 @@ export function BoardMergeDialog({
 
   const startEdit = (group: BoardMergeGroup) => {
     setEditingKey(group.groupKey);
+    setEditingCustomId(null);
     setPicked([...group.boardKeys]);
     setName(group.name);
+    setManualStocks([]);
+    setStockKeyword("");
+    setCodeInput("");
+    setCodeName("");
+    setKeyword("");
+    setConfirmKey(null);
+  };
+
+  const startEditCustom = (board: UserCustomBoard) => {
+    setEditingKey(null);
+    setEditingCustomId(board.id);
+    setPicked([...board.memberBoardKeys]);
+    setName(board.name);
+    setManualStocks(
+      customBoardStocks
+        .filter(
+          (stock) => stock.boardKey === board.boardKey && stock.source === "manual"
+        )
+        .map((stock) => ({
+          thscode: stock.thscode,
+          name: stock.name,
+          ticker: stock.ticker,
+          joinedDate: stock.joinedDate,
+        }))
+    );
+    setStockKeyword("");
+    setCodeInput("");
+    setCodeName("");
     setKeyword("");
     setConfirmKey(null);
   };
 
   const clearForm = () => {
     setEditingKey(null);
+    setEditingCustomId(null);
     setPicked([]);
     setName("");
+    setManualStocks([]);
+    setStockKeyword("");
+    setCodeInput("");
+    setCodeName("");
     setKeyword("");
     setConfirmKey(null);
   };
 
-  /** 组名与现有板块重名时给软提示（不阻断保存） */
+  /** 组名与现有板块/其他自定义板块重名时给软提示（不阻断保存） */
   const duplicateName = useMemo(() => {
     const value = name.trim();
     if (!value) return null;
     const hit = candidates.find((item) => item.name === value);
-    return hit ? hit.name : null;
-  }, [name, candidates]);
+    if (hit) return hit.name;
+    const customHit = customBoards.find(
+      (board) => board.id !== editingCustomId && board.name === value
+    );
+    return customHit ? customHit.name : null;
+  }, [name, candidates, customBoards, editingCustomId]);
 
-  /** 直接把某个子板块移出该组（剩不足 2 个时整组解除）；正在编辑该组时只改选择区，保存后生效 */
+  /** 直接把某个临时合并组的子板块移出（剩不足 2 个时整组解除）；编辑中只改选择区 */
   const removeMember = (group: BoardMergeGroup, boardKey: string) => {
     if (editingKey === group.groupKey) {
       setPicked((prev) => prev.filter((key) => key !== boardKey));
@@ -151,7 +253,64 @@ export function BoardMergeDialog({
     });
   };
 
+  const addManualStock = (item: ManualStockInput) => {
+    if (memberStockCodes.has(item.thscode)) return;
+    setManualStocks((prev) =>
+      prev.some((stock) => stock.thscode === item.thscode) ? prev : [...prev, item]
+    );
+  };
+
+  const addFromOption = (option: StockOption) => {
+    addManualStock({
+      thscode: option.thscode,
+      name: option.name,
+      ticker: option.ticker,
+      joinedDate: option.joinedDate,
+    });
+    setStockKeyword("");
+  };
+
+  const addByCode = () => {
+    if (codeDisabled || !parsedCode) return;
+    const known = stockOptions.find((option) => option.thscode === parsedCode);
+    const ticker = parsedCode.split(".")[0];
+    addManualStock({
+      thscode: parsedCode,
+      name: codeName.trim() || known?.name || ticker,
+      ticker: known?.ticker || ticker,
+      joinedDate:
+        known?.joinedDate ||
+        latestTradeDate ||
+        new Date().toISOString().slice(0, 10),
+    });
+    setCodeInput("");
+    setCodeName("");
+  };
+
+  const removeManualStock = (thscode: string) => {
+    setManualStocks((prev) => prev.filter((stock) => stock.thscode !== thscode));
+  };
+
   const canSubmit = picked.length >= 2;
+
+  const submit = () => {
+    if (!canSubmit) return;
+    if (editingCustom) {
+      onUpdateCustomBoard({
+        id: editingCustom.id,
+        name,
+        memberBoardKeys: picked,
+        manualStocks,
+      });
+    } else {
+      onSubmit({
+        name,
+        boardKeys: picked,
+        replaceGroupKey: editingKey ?? undefined,
+      });
+    }
+    onClose();
+  };
 
   return (
     <div
@@ -168,7 +327,7 @@ export function BoardMergeDialog({
           <div>
             <p className="text-sm font-medium text-ink">合并板块</p>
             <p className="text-xs text-inkDim">
-              只影响你自己的视图：网格、板块排序与周期演变图按合并口径重算，底层板块不变
+              普通合并只影响你自己的视图；永久合并会生成独立的自定义板块，自动跟踪成员板块股票池，也可手动添加股票
             </p>
           </div>
           <button
@@ -181,14 +340,16 @@ export function BoardMergeDialog({
         </div>
 
         <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] overflow-hidden sm:grid-cols-[340px_minmax(0,1fr)] sm:grid-rows-[minmax(0,1fr)]">
-          {/* 左栏：上半新建/编辑，下半已合并组 */}
+          {/* 左栏：上半新建/编辑，下半已合并组与自定义板块 */}
           <div className="flex min-h-0 min-w-0 flex-col overflow-hidden border-b border-line/60 sm:border-b-0 sm:border-r">
             <div className="flex shrink-0 flex-col gap-1.5 border-b border-line/60 px-3 py-2">
               <SectionTitle
                 title={
-                  editing
-                    ? `${editingPermanent ? "改名" : "编辑"}「${editing.name}」`
-                    : "新建合并"
+                  editingCustom
+                    ? `编辑「${editingCustom.name}」`
+                    : editing
+                      ? `编辑「${editing.name}」`
+                      : "新建合并"
                 }
               />
               <div className="flex items-center gap-2">
@@ -196,7 +357,7 @@ export function BoardMergeDialog({
                   htmlFor="merge-name"
                   className="shrink-0 text-xs text-inkMuted"
                 >
-                  组名
+                  名称
                 </label>
                 <input
                   id="merge-name"
@@ -214,178 +375,236 @@ export function BoardMergeDialog({
               <div className="max-h-20 overflow-y-auto">
                 {picked.length > 0 ? (
                   <div className="flex flex-wrap gap-1">
-                    {picked.map((key) =>
-                      editingPermanent ? (
-                        <span
-                          key={key}
-                          className="flex items-center gap-1 rounded border border-line/70 bg-surface px-1.5 py-0.5 text-[11px] text-inkMuted"
-                        >
-                          <span className="max-w-[130px] truncate">{labelOf(key)}</span>
-                        </span>
-                      ) : (
-                        <button
-                          key={key}
-                          type="button"
-                          onClick={() => toggle(key)}
-                          title="点击移出"
-                          className="flex items-center gap-1 rounded border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-[11px] text-accent hover:bg-accent/15"
-                        >
-                          <span className="max-w-[130px] truncate">{labelOf(key)}</span>
-                          <span aria-hidden>×</span>
-                        </button>
-                      )
-                    )}
+                    {picked.map((key) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => toggle(key)}
+                        title="点击移出"
+                        className="flex items-center gap-1 rounded border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-[11px] text-accent hover:bg-accent/15"
+                      >
+                        <span className="max-w-[130px] truncate">{labelOf(key)}</span>
+                        <span aria-hidden>×</span>
+                      </button>
+                    ))}
                   </div>
                 ) : (
                   <p className="text-xs text-inkDim">右侧勾选板块后显示在这里</p>
                 )}
               </div>
+
+              {editingCustom ? (
+                <div className="flex flex-col gap-1 rounded border border-line/60 bg-surface/60 px-2 py-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-inkMuted">
+                      额外股票（手动）
+                    </span>
+                    <span className="text-[10px] text-inkDim">
+                      {manualStocks.length} 只
+                    </span>
+                  </div>
+                  {manualStocks.length > 0 ? (
+                    <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                      {manualStocks.map((stock) => (
+                        <button
+                          key={stock.thscode}
+                          type="button"
+                          onClick={() => removeManualStock(stock.thscode)}
+                          title="点击移除手动股票"
+                          className="flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                        >
+                          <span className="max-w-[120px] truncate">
+                            {stock.name} · {stock.ticker}
+                          </span>
+                          <span className="rounded bg-amber-500/15 px-1 text-[10px]">
+                            手动
+                          </span>
+                          <span aria-hidden>×</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-inkDim">
+                      成员板块股票会自动跟踪；这里可额外手动添加股票
+                    </p>
+                  )}
+                  <input
+                    value={stockKeyword}
+                    onChange={(event) => setStockKeyword(event.target.value)}
+                    placeholder="搜索已有跟踪股票（名称 / 代码）添加额外股票"
+                    className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1 text-xs text-ink outline-none focus:border-accent/60"
+                  />
+                  {stockKeyword.trim() ? (
+                    <div className="max-h-24 overflow-y-auto rounded border border-line/60">
+                      {stockMatches.length === 0 ? (
+                        <p className="px-2 py-1.5 text-[11px] text-inkDim">
+                          没有匹配的股票，可按下方代码添加
+                        </p>
+                      ) : (
+                        stockMatches.map((option) => {
+                          const alreadyMember = memberStockCodes.has(option.thscode);
+                          const alreadyManual = manualStocks.some(
+                            (stock) => stock.thscode === option.thscode
+                          );
+                          const disabled = alreadyMember || alreadyManual;
+                          return (
+                            <button
+                              key={option.thscode}
+                              type="button"
+                              disabled={disabled}
+                              onClick={() => addFromOption(option)}
+                              className="flex w-full items-center justify-between gap-2 px-2 py-1 text-left text-[11px] text-inkMuted hover:bg-line/40 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              <span className="min-w-0 truncate">
+                                {option.name} · {option.ticker}
+                              </span>
+                              <span className="shrink-0 text-[10px] text-inkDim">
+                                {alreadyMember
+                                  ? "已在成员板块"
+                                  : alreadyManual
+                                    ? "已添加"
+                                    : option.joinedDate.slice(5)}
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  ) : null}
+                  <div className="flex items-center gap-1">
+                    <input
+                      value={codeInput}
+                      onChange={(event) => setCodeInput(event.target.value)}
+                      placeholder="按代码添加，如 600000 / 600000.SH"
+                      className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1 text-xs text-ink outline-none focus:border-accent/60"
+                    />
+                    <input
+                      value={codeName}
+                      onChange={(event) => setCodeName(event.target.value)}
+                      placeholder="名称(可选)"
+                      className="w-24 shrink-0 rounded border border-line bg-surface px-2 py-1 text-xs text-ink outline-none focus:border-accent/60"
+                    />
+                    <button
+                      type="button"
+                      onClick={addByCode}
+                      disabled={codeDisabled}
+                      className="shrink-0 rounded border border-line px-2 py-1 text-[11px] text-inkMuted hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      添加
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] text-inkDim">
-                  {editingPermanent
-                    ? `成员已锁定 ${picked.length} 个，仅可改名`
-                    : `共 ${picked.length} 个，至少 2 个`}
+                  共 {picked.length} 个，至少 2 个
                 </span>
                 <div className="flex shrink-0 gap-1.5">
-                  {editing ? (
+                  {isEditing ? (
                     <button
                       type="button"
                       onClick={clearForm}
                       className="rounded border border-line px-2 py-1 text-xs text-inkMuted hover:text-ink"
                     >
-                      {editingPermanent ? "取消" : "取消编辑"}
+                      取消编辑
                     </button>
                   ) : null}
                   <button
                     type="button"
-                    onClick={() => {
-                      if (!canSubmit) return;
-                      onSubmit({
-                        name,
-                        boardKeys: picked,
-                        replaceGroupKey: editingKey ?? undefined,
-                      });
-                      onClose();
-                    }}
+                    onClick={submit}
                     disabled={!canSubmit}
                     className="rounded bg-accent px-2.5 py-1 text-xs font-medium text-onAccent disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    {editing ? (editingPermanent ? "保存名称" : "保存修改") : "保存合并"}
+                    {isEditing ? "保存修改" : "保存合并"}
                   </button>
                 </div>
               </div>
             </div>
 
-            <div className="flex min-h-0 flex-1 flex-col gap-1 px-3 py-2">
+            <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-2">
               <div className="shrink-0">
                 <SectionTitle title="已合并" badge={`${merges.length} 组`} />
                 <p className="mt-1 text-[11px] text-inkDim">
                   点「编辑」增减成员；点「永久合并」升级为独立的自定义板块，之后不可解除
                 </p>
               </div>
-              <ul className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto">
-                {merges.length === 0 ? (
-                  <li className="rounded border border-dashed border-line px-2 py-4 text-center text-xs text-inkDim">
-                    还没有合并组，在右侧选 2 个以上板块新建
-                  </li>
-                ) : null}
-                {merges.map((group) => {
-                  const active = editingKey === group.groupKey;
-                  return (
-                    <li
-                      key={group.groupKey}
-                      className={`shrink-0 rounded border px-2 py-1 ${
-                        active
-                          ? "border-accent/40 bg-accent/5"
-                          : "border-line/60 bg-surface/60"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="flex min-w-0 items-center gap-1 text-sm font-medium text-ink">
-                          <span className="min-w-0 truncate">{group.name}</span>
-                          {group.permanent ? (
-                            <span className="shrink-0 rounded bg-accent/10 px-1 text-[10px] font-normal text-accent">
-                              自定义
-                            </span>
-                          ) : null}
-                        </p>
-                        <div className="flex shrink-0 items-center gap-1">
-                          {group.permanent ? (
+              {merges.length === 0 ? (
+                <p className="rounded border border-dashed border-line px-2 py-3 text-center text-xs text-inkDim">
+                  还没有合并组，在右侧选 2 个以上板块新建
+                </p>
+              ) : (
+                <ul className="flex shrink-0 flex-col gap-1">
+                  {merges.map((group) => {
+                    const active = editingKey === group.groupKey;
+                    return (
+                      <li
+                        key={group.groupKey}
+                        className={`shrink-0 rounded border px-2 py-1 ${
+                          active
+                            ? "border-accent/40 bg-accent/5"
+                            : "border-line/60 bg-surface/60"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="flex min-w-0 items-center gap-1 text-sm font-medium text-ink">
+                            <span className="min-w-0 truncate">{group.name}</span>
+                          </p>
+                          <div className="flex shrink-0 items-center gap-1">
                             <button
                               type="button"
                               onClick={() => (active ? clearForm() : startEdit(group))}
                               className="rounded px-1.5 py-0.5 text-[11px] text-accent hover:bg-accent/10"
                             >
-                              {active ? "取消改名" : "改名"}
-                            </button>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => (active ? clearForm() : startEdit(group))}
-                                className="rounded px-1.5 py-0.5 text-[11px] text-accent hover:bg-accent/10"
-                              >
-                                {active ? "取消编辑" : "编辑"}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (active) clearForm();
-                                  onDelete(group.groupKey);
-                                }}
-                                className="rounded px-1.5 py-0.5 text-[11px] text-red-500 hover:bg-red-500/10"
-                              >
-                                解除
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmKey(group.groupKey)}
-                                title="确认为同一板块：升级为独立的自定义板块，原板块继续保留"
-                                className="rounded px-1.5 py-0.5 text-[11px] text-inkMuted hover:bg-line hover:text-ink"
-                              >
-                                永久合并
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                      {confirmKey === group.groupKey ? (
-                        <div className="mt-1 flex items-center justify-between gap-2 rounded bg-amber-500/10 px-1.5 py-1 text-[11px] text-amber-700 dark:text-amber-300">
-                          <span>永久合并后不可解除，仅可改名</span>
-                          <span className="flex shrink-0 items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => setConfirmKey(null)}
-                              className="rounded px-1 py-0.5 hover:bg-amber-500/15"
-                            >
-                              取消
+                              {active ? "取消编辑" : "编辑"}
                             </button>
                             <button
                               type="button"
                               onClick={() => {
-                                setConfirmKey(null);
                                 if (active) clearForm();
-                                onMakePermanent(group.groupKey);
+                                onDelete(group.groupKey);
                               }}
-                              className="rounded bg-amber-500/20 px-1.5 py-0.5 font-medium"
+                              className="rounded px-1.5 py-0.5 text-[11px] text-red-500 hover:bg-red-500/10"
                             >
-                              确认
+                              解除
                             </button>
-                          </span>
-                        </div>
-                      ) : null}
-                      <div className="mt-1 flex flex-wrap gap-1">
-                        {group.boardKeys.map((key) =>
-                          group.permanent ? (
-                            <span
-                              key={key}
-                              className="flex items-center gap-1 rounded bg-line/50 px-1.5 py-0.5 text-[11px] text-inkMuted"
+                            <button
+                              type="button"
+                              onClick={() => setConfirmKey(group.groupKey)}
+                              title="确认为同一板块：升级为独立的自定义板块，原板块继续保留"
+                              className="rounded px-1.5 py-0.5 text-[11px] text-inkMuted hover:bg-line hover:text-ink"
                             >
-                              <span className="max-w-[150px] truncate">
-                                {boardLabels[key] ?? key}
-                              </span>
+                              永久合并
+                            </button>
+                          </div>
+                        </div>
+                        {confirmKey === group.groupKey ? (
+                          <div className="mt-1 flex items-center justify-between gap-2 rounded bg-amber-500/10 px-1.5 py-1 text-[11px] text-amber-700 dark:text-amber-300">
+                            <span>永久合并后成为独立自定义板块，不可解除（之后可编辑成员/名称）</span>
+                            <span className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setConfirmKey(null)}
+                                className="rounded px-1 py-0.5 hover:bg-amber-500/15"
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmKey(null);
+                                  if (active) clearForm();
+                                  onMakePermanent(group.groupKey);
+                                }}
+                                className="rounded bg-amber-500/20 px-1.5 py-0.5 font-medium"
+                              >
+                                确认
+                              </button>
                             </span>
-                          ) : (
+                          </div>
+                        ) : null}
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {group.boardKeys.map((key) => (
                             <button
                               key={key}
                               type="button"
@@ -398,17 +617,89 @@ export function BoardMergeDialog({
                               </span>
                               <span aria-hidden>×</span>
                             </button>
-                          )
-                        )}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
+                          ))}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+
+              <div className="shrink-0">
+                <SectionTitle
+                  title="自定义板块"
+                  badge={`${customBoards.length} 块`}
+                />
+                <p className="mt-1 text-[11px] text-inkDim">
+                  独立数据板块，不可解除；可编辑成员（追加/移出）与额外股票
+                </p>
+              </div>
+              {customBoards.length === 0 ? (
+                <p className="rounded border border-dashed border-line px-2 py-3 text-center text-xs text-inkDim">
+                  在已合并组上点「永久合并」可生成自定义板块
+                </p>
+              ) : (
+                <ul className="flex shrink-0 flex-col gap-1">
+                  {customBoards.map((board) => {
+                    const active = editingCustomId === board.id;
+                    const manualCount = customBoardStocks.filter(
+                      (stock) =>
+                        stock.boardKey === board.boardKey && stock.source === "manual"
+                    ).length;
+                    return (
+                      <li
+                        key={board.id}
+                        className={`shrink-0 rounded border px-2 py-1 ${
+                          active
+                            ? "border-accent/40 bg-accent/5"
+                            : "border-line/60 bg-surface/60"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="flex min-w-0 items-center gap-1 text-sm font-medium text-ink">
+                            <span className="min-w-0 truncate">{board.name}</span>
+                            <span className="shrink-0 rounded bg-accent/10 px-1 text-[10px] font-normal text-accent">
+                              自定义
+                            </span>
+                          </p>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                active ? clearForm() : startEditCustom(board)
+                              }
+                              className="rounded px-1.5 py-0.5 text-[11px] text-accent hover:bg-accent/10"
+                            >
+                              {active ? "取消编辑" : "编辑"}
+                            </button>
+                          </div>
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {board.memberBoardKeys.map((key) => (
+                            <span
+                              key={key}
+                              className="flex items-center gap-1 rounded bg-line/50 px-1.5 py-0.5 text-[11px] text-inkMuted"
+                            >
+                              <span className="max-w-[150px] truncate">
+                                {boardLabels[key] ?? key}
+                              </span>
+                            </span>
+                          ))}
+                          {manualCount > 0 ? (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+                              手动 +{manualCount}
+                            </span>
+                          ) : null}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </div>
           </div>
 
-          {/* 右栏：搜索 + 按月分组的板块（每组三列） */}
+          {/* 右栏：搜索 + 按月分组的板块（每组四列） */}
           <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-hidden px-3 py-2">
             <div className="flex shrink-0 items-center gap-2">
               <input
@@ -418,7 +709,7 @@ export function BoardMergeDialog({
                 className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1.5 text-sm text-ink outline-none focus:border-accent/60"
               />
               <span className="shrink-0 text-xs text-inkDim">
-                {editingPermanent ? "成员已锁定" : `已选 ${picked.length}`}
+                已选 {picked.length}
               </span>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto rounded border border-line/60 [&>section]:border-t [&>section]:border-line/40 [&>section:first-of-type]:border-t-0">
@@ -475,7 +766,7 @@ export function BoardMergeDialog({
               ))}
             </div>
             <p className="shrink-0 text-[11px] text-inkDim">
-              成员按股票去重、入池日取最早，家数 / 最高板 / 阶段按合并后重算；已属于其它合并组的板块不出现在这里。永久合并后成为独立的自定义板块（原板块照常保留），不可解除、只能改名。
+              普通合并是视图透视，只影响你自己；永久合并生成独立的自定义板块（原板块照常保留），不可解除，可追加/移出成员，成员股票自动跟踪，也可手动添加额外股票。已属于其它临时合并组的板块不出现在这里。
             </p>
           </div>
         </div>

@@ -20,8 +20,41 @@ export type BoardMergeGroup = {
   name: string;
   /** 被合并的板块实例 key（board_registry.board_key） */
   boardKeys: string[];
-  /** 永久合并：升级为独立的自定义板块，与成员板块共存且不可解除 */
+  /** 展示层适配自定义板块时使用；临时合并本身不带 */
   permanent?: boolean;
+};
+
+/** 用户自定义板块（永久合并产物）：独立实体，与成员系统板块共存 */
+export type UserCustomBoard = {
+  id: string;
+  /** 视图 key：custom:<id> 或迁移过来的 custom:<旧 groupKey> */
+  boardKey: string;
+  name: string;
+  /** 成员系统板块 board_key 数组 */
+  memberBoardKeys: string[];
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** 自定义板块股票池记录：member = 成员并集自动维护；manual = 用户手动额外添加 */
+export type CustomBoardStockRecord = BoardStockRecord & {
+  source: "member" | "manual";
+};
+
+/** 弹窗里提交的手动股票 */
+export type ManualStockInput = {
+  thscode: string;
+  name: string;
+  ticker: string;
+  joinedDate: string;
+};
+
+/** 弹窗搜索可选手动股票的选项 */
+export type StockOption = {
+  thscode: string;
+  name: string;
+  ticker: string;
+  joinedDate: string;
 };
 
 /** 临时合并（替换成员板块）的虚拟 key 前缀 */
@@ -31,6 +64,8 @@ const CUSTOM_BOARD_PREFIX = "custom:";
 
 /** 未登录（含开发跳过鉴权）时合并配置的本地存储键 */
 export const MERGE_STORAGE_KEY = "echelon-board-merges-v1";
+/** 未登录时自定义板块（定义 + 股票池）的本地存储键 */
+export const CUSTOM_BOARDS_STORAGE_KEY = "echelon-custom-boards-v1";
 
 /** 辨识度强弱，用于合并后同一股票的多板块标记择优 */
 const RECOGNITION_RANK: Record<Recognition, number> = {
@@ -176,38 +211,106 @@ export function applyBoardMerges(input: {
 export type BoardCustomResult = {
   registry: BoardRegistry;
   boardStocks: BoardStockRecord[];
-  /** 生效的自定义板块 key（custom:<groupKey>） */
+  /** 生效的自定义板块 key（custom:...） */
   customBoardKeys: string[];
-  /** 自定义板块 key -> 合并组 */
+  /** 自定义板块 key -> 展示适配的合并组信息 */
   customByBoardKey: Record<string, BoardMergeGroup>;
 };
 
 /**
- * 应用永久合并：生成「独立的自定义板块」**附加**到视图上，
- * 成员板块 A、B 保持原样（与临时合并的替换语义相反）。
- * - 创建日期取成员中最小的 startDate（与更早的成员板块一致）；
- * - 结束日期仅在成员全部结束时取最晚；
- * - 成员按 thscode 去重、入池日取最早；
- * - 成员板块已不存在时跳过，有效成员不足 2 个则整组不生效。
+ * 按成员集合从全局股票池生成自定义板块的 member 股票（按 thscode 去重、入池日取最早）。
+ * 与 DB 触发器 rebuild_custom_board_stocks 同口径，用于客户端乐观更新 / localStorage。
+ */
+export function buildCustomBoardStockUnion(input: {
+  baseBoardStocks: BoardStockRecord[];
+  memberBoardKeys: string[];
+  targetBoardKey: string;
+}): CustomBoardStockRecord[] {
+  const { baseBoardStocks, memberBoardKeys, targetBoardKey } = input;
+  const memberSet = new Set(memberBoardKeys);
+  const byCode = new Map<string, BoardStockRecord>();
+  for (const stock of baseBoardStocks) {
+    if (!memberSet.has(stock.boardKey)) continue;
+    const prev = byCode.get(stock.thscode);
+    if (!prev || stock.joinedDate < prev.joinedDate) byCode.set(stock.thscode, stock);
+  }
+  return [...byCode.values()].map((stock) => ({
+    ...stock,
+    boardKey: targetBoardKey,
+    source: "member" as const,
+  }));
+}
+
+/** 合成自定义板块最终股票池：成员股票 + 手动股票（同 thscode 时手动覆盖，匹配 DB 行为） */
+export function mergeCustomBoardStocks(input: {
+  memberStocks: CustomBoardStockRecord[];
+  manualStocks: ManualStockInput[];
+  targetBoardKey: string;
+}): CustomBoardStockRecord[] {
+  const byCode = new Map<string, CustomBoardStockRecord>();
+  for (const stock of input.memberStocks) byCode.set(stock.thscode, stock);
+  for (const item of input.manualStocks) {
+    byCode.set(item.thscode, {
+      boardKey: input.targetBoardKey,
+      thscode: item.thscode,
+      name: item.name,
+      ticker: item.ticker,
+      joinedDate: item.joinedDate,
+      source: "manual",
+    });
+  }
+  return [...byCode.values()];
+}
+
+/** 全局跟踪股票池去重为搜索选项（入池日取最早） */
+export function buildStockOptions(baseBoardStocks: BoardStockRecord[]): StockOption[] {
+  const map = new Map<string, StockOption>();
+  for (const stock of baseBoardStocks) {
+    const prev = map.get(stock.thscode);
+    if (!prev || stock.joinedDate < prev.joinedDate) {
+      map.set(stock.thscode, {
+        thscode: stock.thscode,
+        name: stock.name,
+        ticker: stock.ticker,
+        joinedDate: stock.joinedDate,
+      });
+    }
+  }
+  return [...map.values()].sort((a, b) => a.ticker.localeCompare(b.ticker));
+}
+
+/**
+ * 把用户的自定义板块（独立数据表）附加到视图上：
+ * - 元信息从当前成员在全局 baseRegistry 的记录推导；
+ * - 股票池直接采用独立表落库的 customBoardStocks（不再从成员求并集）；
+ * - 成员板块 A、B 保持原样，与临时合并的替换语义互不影响。
  */
 export function applyCustomBoards(input: {
+  baseRegistry: BoardRegistry;
   registry: BoardRegistry;
   boardStocks: BoardStockRecord[];
-  groups?: BoardMergeGroup[];
+  customBoards?: UserCustomBoard[];
+  customBoardStocks?: CustomBoardStockRecord[];
 }): BoardCustomResult {
-  const { registry, boardStocks, groups = [] } = input;
+  const {
+    baseRegistry,
+    registry,
+    boardStocks,
+    customBoards = [],
+    customBoardStocks = [],
+  } = input;
   const customRegistry: BoardRegistry = { ...registry };
   const customByBoardKey: Record<string, BoardMergeGroup> = {};
   const customBoardKeys: string[] = [];
-  /** 自定义板块 key -> (thscode -> 成员记录)，同一股票取最早入池日 */
-  const membersByCustom = new Map<string, Map<string, BoardStockRecord>>();
+  const validKeySet = new Set<string>();
 
-  for (const group of groups) {
-    if (!group.permanent) continue;
-    const boardKeys = [...new Set(group.boardKeys)].filter((key) => registry[key]);
+  for (const board of customBoards) {
+    const boardKeys = [...new Set(board.memberBoardKeys)].filter(
+      (key) => baseRegistry[key]
+    );
     if (boardKeys.length < 2) continue;
 
-    const records = boardKeys.map((key) => registry[key]);
+    const records = boardKeys.map((key) => baseRegistry[key]);
     const earliest = [...records].sort((a, b) =>
       a.startDate.localeCompare(b.startDate)
     )[0];
@@ -218,20 +321,26 @@ export function applyCustomBoards(input: {
           records[0].endDate!
         )
       : null;
-    const boardKey = customBoardKey(group.groupKey);
     const record: BoardRecord = {
-      boardKey,
-      name: group.name.trim() || earliest.name,
+      boardKey: board.boardKey,
+      name: board.name.trim() || earliest.name,
       startDate: earliest.startDate,
       endDate,
       groupedDates: [...new Set(records.flatMap((item) => item.groupedDates))].sort(),
       createdAt: earliest.createdAt,
-      updatedAt: earliest.updatedAt,
+      updatedAt: board.updatedAt,
     };
-    customRegistry[boardKey] = record;
-    customByBoardKey[boardKey] = group;
-    customBoardKeys.push(boardKey);
-    membersByCustom.set(boardKey, new Map());
+    customRegistry[board.boardKey] = record;
+    customBoardKeys.push(board.boardKey);
+    validKeySet.add(board.boardKey);
+    customByBoardKey[board.boardKey] = {
+      groupKey: board.boardKey.startsWith(CUSTOM_BOARD_PREFIX)
+        ? board.boardKey.slice(CUSTOM_BOARD_PREFIX.length)
+        : board.boardKey,
+      name: record.name,
+      boardKeys,
+      permanent: true,
+    };
   }
 
   if (customBoardKeys.length === 0) {
@@ -239,18 +348,9 @@ export function applyCustomBoards(input: {
   }
 
   const result: BoardStockRecord[] = [...boardStocks];
-  for (const stock of boardStocks) {
-    for (const [boardKey, group] of Object.entries(customByBoardKey)) {
-      if (!group.boardKeys.includes(stock.boardKey)) continue;
-      const byCode = membersByCustom.get(boardKey)!;
-      const prev = byCode.get(stock.thscode);
-      if (!prev || stock.joinedDate < prev.joinedDate) byCode.set(stock.thscode, stock);
-    }
-  }
-  for (const [boardKey, byCode] of membersByCustom) {
-    for (const stock of byCode.values()) {
-      result.push({ ...stock, boardKey });
-    }
+  for (const stock of customBoardStocks) {
+    if (!validKeySet.has(stock.boardKey)) continue;
+    result.push(stock);
   }
 
   return {

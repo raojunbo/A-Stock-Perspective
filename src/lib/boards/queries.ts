@@ -7,7 +7,12 @@ import {
   isSupabaseConfigured,
 } from "@/lib/supabase/config";
 import { boardRowId } from "@/lib/board-label";
-import { createMergeGroupKey, type BoardMergeGroup } from "@/lib/board-merge";
+import {
+  createMergeGroupKey,
+  type BoardMergeGroup,
+  type CustomBoardStockRecord,
+  type UserCustomBoard,
+} from "@/lib/board-merge";
 import { parseLimitUpBoardStyle } from "@/lib/limit-up-style";
 import type {
   BoardRecord,
@@ -34,8 +39,12 @@ export type BoardPageData = {
   autoMarks: Record<string, Recognition>;
   /** 当前登录用户 id；DEV_SKIP_AUTH / 未登录时为 null（标记只读） */
   marksUserId: string | null;
-  /** 当前用户的板块合并组（只影响本人视图；未登录时为空，页面改用 localStorage） */
+  /** 当前用户的临时板块合并组（只影响本人视图；未登录时为空，页面改用 localStorage） */
   merges: BoardMergeGroup[];
+  /** 当前用户的自定义板块定义（独立数据表；未登录时为空，页面改用 localStorage） */
+  customBoards: UserCustomBoard[];
+  /** 自定义板块自己的股票池（含 member / manual 来源） */
+  customBoardStocks: CustomBoardStockRecord[];
   /** 当前用户特别关注的板块 key（用于列表置顶；未登录时为空，页面改用 localStorage） */
   favoriteKeys: string[];
 };
@@ -48,6 +57,8 @@ const EMPTY: BoardPageData = {
   autoMarks: {},
   marksUserId: null,
   merges: [],
+  customBoards: [],
+  customBoardStocks: [],
   favoriteKeys: [],
 };
 
@@ -100,8 +111,24 @@ type MergeRow = {
   group_key: string;
   name: string;
   board_keys: string[] | null;
-  /** 永久合并：升级为独立的自定义板块，与成员板块共存 */
-  is_permanent: boolean | null;
+};
+
+type UserCustomBoardRow = {
+  id: string;
+  board_key: string;
+  name: string;
+  member_board_keys: string[] | null;
+  created_at: string;
+  updated_at: string;
+};
+
+type UserCustomBoardStockRow = {
+  custom_board_id: string;
+  thscode: string;
+  name: string;
+  ticker: string | null;
+  joined_date: string;
+  source: string | null;
 };
 
 type FavoriteRow = {
@@ -310,7 +337,7 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
           supabase
             .from("user_board_merges")
             .select(
-              "group_key, name, board_keys, is_permanent",
+              "group_key, name, board_keys",
               withCount ? { count: "exact" } : undefined
             )
             .eq("user_id", userId)
@@ -341,6 +368,56 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
         ).then((rows) => rows.map((row) => row.board_key))
       : []
   );
+  const customBoardsPromise: Promise<UserCustomBoardRow[]> = userIdPromise.then(
+    (userId) =>
+      userId
+        ? safeQuery<UserCustomBoardRow>(
+            "user_custom_boards",
+            (from, to, withCount) =>
+              supabase
+                .from("user_custom_boards")
+                .select(
+                  "id, board_key, name, member_board_keys, created_at, updated_at",
+                  withCount ? { count: "exact" } : undefined
+                )
+                .eq("user_id", userId)
+                .order("created_at", { ascending: true })
+                .range(from, to)
+                .then((res) => ({
+                  data: res.data as UserCustomBoardRow[] | null,
+                  error: res.error,
+                  count: res.count,
+                }))
+          )
+        : []
+  );
+  const customBoardStocksPromise: Promise<UserCustomBoardStockRow[]> =
+    customBoardsPromise.then((boards) =>
+      boards.length > 0
+        ? safeQuery<UserCustomBoardStockRow>(
+            "user_custom_board_stocks",
+            (from, to, withCount) =>
+              supabase
+                .from("user_custom_board_stocks")
+                .select(
+                  "custom_board_id, thscode, name, ticker, joined_date, source",
+                  withCount ? { count: "exact" } : undefined
+                )
+                .in(
+                  "custom_board_id",
+                  boards.map((board) => board.id)
+                )
+                .order("custom_board_id", { ascending: true })
+                .order("thscode", { ascending: true })
+                .range(from, to)
+                .then((res) => ({
+                  data: res.data as UserCustomBoardStockRow[] | null,
+                  error: res.error,
+                  count: res.count,
+                }))
+          )
+        : []
+    );
   // 近 PRICE_WINDOW_DAYS 天行情：够回算连板数与涨停形态（需要 OHLC）
   const priceRowsPromise: Promise<StockDailyPriceRow[]> = latestTradeDatePromise.then(
     (latestDate) =>
@@ -374,6 +451,8 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     autoRows,
     userRows,
     mergeRows,
+    customBoardRows,
+    customBoardStockRows,
     favoriteKeys,
     priceRows,
     userId,
@@ -383,6 +462,8 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     autoMarksPromise,
     userMarksPromise,
     userMergesPromise,
+    customBoardsPromise,
+    customBoardStocksPromise,
     userFavoritesPromise,
     priceRowsPromise,
     userIdPromise,
@@ -438,10 +519,37 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
         groupKey: row.group_key || createMergeGroupKey(boardKeys),
         name: row.name,
         boardKeys,
-        permanent: row.is_permanent === true,
       };
     })
     .filter((item): item is BoardMergeGroup => item !== null);
+
+  const customBoards: UserCustomBoard[] = customBoardRows.map((row) => ({
+    id: row.id,
+    boardKey: row.board_key,
+    name: row.name,
+    memberBoardKeys: Array.isArray(row.member_board_keys)
+      ? [...new Set(row.member_board_keys)]
+      : [],
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }));
+  const customBoardKeyById = new Map(
+    customBoards.map((board) => [board.id, board.boardKey])
+  );
+  const customBoardStocks: CustomBoardStockRecord[] = customBoardStockRows
+    .map((row) => {
+      const boardKey = customBoardKeyById.get(row.custom_board_id);
+      if (!boardKey) return null;
+      return {
+        boardKey,
+        thscode: row.thscode,
+        name: row.name,
+        ticker: row.ticker ?? "",
+        joinedDate: row.joined_date,
+        source: row.source === "manual" ? ("manual" as const) : ("member" as const),
+      };
+    })
+    .filter((item): item is CustomBoardStockRecord => item !== null);
 
   return {
     registry,
@@ -451,6 +559,8 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     autoMarks,
     marksUserId: userId,
     merges,
+    customBoards,
+    customBoardStocks,
     favoriteKeys,
   };
 });

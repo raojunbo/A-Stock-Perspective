@@ -17,6 +17,10 @@ import {
   writeBoardStocks,
   writeStockDailyPrices,
 } from "./board-store";
+import {
+  readActiveCustomBoardStocks,
+  syncAllCustomBoardMemberStocks,
+} from "./custom-boards";
 import { syncTrackedPrices } from "./prices";
 
 /**
@@ -243,12 +247,17 @@ async function fuseAndSync(
   await writeNarrativeLedgers(days, fusion.ledgerByDay);
 
   if (registryRead.ok) {
+    const extraTrackedStocks = await readActiveCustomBoardStocks({
+      registry: fusion.boardRegistry,
+      latestDate: days[days.length - 1].date,
+    });
     const synced = await syncTrackedPrices({
       latestDate: days[days.length - 1].date,
       boardStocks: fusion.boardStocks,
       registry: fusion.boardRegistry,
       existingPrices,
       limitUpPool: poolsByDay[poolsByDay.length - 1]?.limitUp ?? [],
+      extraStocks: extraTrackedStocks,
     });
     if (synced.prices.length > 0) {
       // 用补齐后的每日行情重新推演生命周期（龙头回撤 50% → 结束跟踪）
@@ -262,6 +271,7 @@ async function fuseAndSync(
     await writeBoardRegistry(fusion.boardRegistry);
     await writeBoardStocks(fusion.boardStocks);
     await writeStockDailyPrices(synced.prices);
+    await syncAllCustomBoardMemberStocks();
   }
 
   return {

@@ -118,8 +118,17 @@ export async function syncTrackedPrices(input: {
   existingPrices: Record<string, Record<string, StockDailyPrice>>;
   /** 当日涨停池（落库时写入连板数、涨停形态、封单额等派生字段） */
   limitUpPool: LimitUpPoolItem[];
+  /** 活跃自定义板块的股票（含手动股票）：即使其原成员板块已结束也继续同步行情 */
+  extraStocks?: BoardStockRecord[];
 }): Promise<{ prices: StockDailyPrice[]; merged: Record<string, Record<string, StockDailyPrice>> }> {
-  const { latestDate, boardStocks, registry, existingPrices, limitUpPool } = input;
+  const {
+    latestDate,
+    boardStocks,
+    registry,
+    existingPrices,
+    limitUpPool,
+    extraStocks = [],
+  } = input;
 
   const activeBoardKeys = new Set(
     Object.values(registry)
@@ -131,6 +140,13 @@ export async function syncTrackedPrices(input: {
   const joinedByCode = new Map<string, string>();
   for (const stock of boardStocks) {
     if (!activeBoardKeys.has(stock.boardKey)) continue;
+    if (stock.joinedDate > latestDate) continue;
+    const prev = joinedByCode.get(stock.thscode);
+    if (!prev || stock.joinedDate < prev) {
+      joinedByCode.set(stock.thscode, stock.joinedDate);
+    }
+  }
+  for (const stock of extraStocks) {
     if (stock.joinedDate > latestDate) continue;
     const prev = joinedByCode.get(stock.thscode);
     if (!prev || stock.joinedDate < prev) {
@@ -151,6 +167,9 @@ export async function syncTrackedPrices(input: {
   const limitUpByCode = new Map(limitUpPool.map((item) => [item.thscode, item]));
   const nameByCode = new Map<string, string>();
   for (const stock of boardStocks) {
+    if (!nameByCode.has(stock.thscode)) nameByCode.set(stock.thscode, stock.name);
+  }
+  for (const stock of extraStocks) {
     if (!nameByCode.has(stock.thscode)) nameByCode.set(stock.thscode, stock.name);
   }
   const prices = fetched.map((price) => {

@@ -44,6 +44,8 @@ export default async function EchelonPage({ searchParams }: Props) {
         autoMarks={boardData.autoMarks}
         marksUserId={boardData.marksUserId}
         initialMerges={boardData.merges}
+        initialCustomBoards={boardData.customBoards}
+        initialCustomBoardStocks={boardData.customBoardStocks}
         initialFavorites={boardData.favoriteKeys}
       />
     </section>
