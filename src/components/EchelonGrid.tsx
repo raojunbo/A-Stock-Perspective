@@ -42,31 +42,17 @@ const DEFAULT_COLLAPSE_GROUP_THRESHOLD = 40;
 /** 行数超过该阈值时默认全部折叠（TopN 官方成分多归属数据量大） */
 const DEFAULT_COLLAPSE_ROW_THRESHOLD = 600;
 
-const RECOGNITION_STAR_CLASS: Record<Recognition, string> = {
-  总龙头: "text-amber-400",
-  板块龙: "text-amber-500",
-  卡位龙1: "text-sky-300",
-  卡位龙2: "text-sky-400",
-  卡位龙3: "text-sky-500",
+/** 左侧板块内股票标签配色 */
+const RECOGNITION_TAG_CLASS: Record<Recognition, string> = {
+  总龙头: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+  板块龙: "bg-orange-500/15 text-orange-700 dark:text-orange-300",
+  卡位龙1: "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+  卡位龙2: "bg-violet-500/15 text-violet-700 dark:text-violet-300",
+  卡位龙3: "bg-teal-500/15 text-teal-700 dark:text-teal-300",
 };
 
 const RECOGNITION_STORAGE_KEY = "echelon-recognition-v1";
 const FAVORITES_STORAGE_KEY = "echelon-board-favorites-v1";
-
-function RecognitionStar({ recognition }: { recognition: Recognition }) {
-  return (
-    <svg
-      viewBox="0 0 20 20"
-      className={`h-3 w-3 shrink-0 ${RECOGNITION_STAR_CLASS[recognition]}`}
-      fill="currentColor"
-      role="img"
-      aria-label={recognition}
-    >
-      <title>{recognition}</title>
-      <path d="M10 1.5l2.6 5.4 5.9.8-4.3 4.1 1.1 5.9-5.3-2.9-5.3 2.9 1.1-5.9L1.5 7.7l5.9-.8L10 1.5z" />
-    </svg>
-  );
-}
 
 /** 板块标题上的特别关注星标：未关注灰色描边，已关注黄色实心 */
 function FollowStar({ followed }: { followed: boolean }) {
@@ -132,11 +118,9 @@ function formatDateHeader(iso: string): { dateLabel: string; weekday: string } {
 function CellContent({
   cell,
   colors,
-  recognition,
 }: {
   cell: CellDisplay;
   colors: CellColorClass | null;
-  recognition?: Recognition;
 }) {
   const styleTitle = cell.limitUpBoardStyle
     ? LIMIT_UP_STYLE_DESCRIPTIONS[cell.limitUpBoardStyle]
@@ -147,7 +131,6 @@ function CellContent({
         className={`flex min-w-0 items-center gap-1 text-[15px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
       >
         <span className="truncate">{cell.name}</span>
-        {recognition ? <RecognitionStar recognition={recognition} /> : null}
       </div>
       {cell.subline ? (
         <div
@@ -167,12 +150,10 @@ function CellContent({
 function DataRow({
   row,
   days,
-  recognition,
   onOpenRecognition,
 }: {
   row: GridRow;
   days: EchelonGridData["days"];
-  recognition?: Recognition;
   onOpenRecognition: (row: GridRow, el: HTMLElement) => void;
 }) {
   return (
@@ -190,7 +171,7 @@ function DataRow({
           >
             {cell ? (
               <div onClick={(event) => onOpenRecognition(row, event.currentTarget)}>
-                <CellContent cell={cell} colors={colors} recognition={recognition} />
+                <CellContent cell={cell} colors={colors} />
               </div>
             ) : (
               <div className="min-h-[48px]" />
@@ -1006,14 +987,17 @@ export function EchelonGrid({
                         >
                           <div className="flex min-w-0 items-center gap-1 text-[13px] font-medium text-ink">
                             <span className="truncate">{row.displayName}</span>
-                            {mark ? <RecognitionStar recognition={mark} /> : null}
+                            {mark ? (
+                              <span
+                                className={`shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[10px] font-medium leading-none ${RECOGNITION_TAG_CLASS[mark]}`}
+                              >
+                                {mark}
+                              </span>
+                            ) : null}
                           </div>
                           <div className="text-[11px] text-inkDim">
-                            {filter !== "all" && mark
-                              ? `${mark} · ${row.thscode.slice(0, 6)}`
-                              : `${
-                                  indexInGroup === 0 ? "龙头" : `第 ${indexInGroup + 1} 梯`
-                                } · ${row.thscode.slice(0, 6)}`}
+                            {indexInGroup === 0 ? "龙头" : `第 ${indexInGroup + 1} 梯`} ·{" "}
+                            {row.thscode.slice(0, 6)}
                           </div>
                         </div>
                       );
@@ -1084,7 +1068,6 @@ export function EchelonGrid({
                           key={row.id}
                           row={row}
                           days={days}
-                          recognition={recognition[row.id]}
                           onOpenRecognition={openRecognitionMenu}
                         />
                       ))
@@ -1143,7 +1126,6 @@ export function EchelonGrid({
                       : "text-inkMuted hover:bg-line/60 hover:text-ink"
                   }`}
                 >
-                  <RecognitionStar recognition={option} />
                   {option}
                 </button>
               );
