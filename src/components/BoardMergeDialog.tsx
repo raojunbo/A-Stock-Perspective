@@ -525,7 +525,7 @@ export function BoardMergeDialog({
               <div className="shrink-0">
                 <SectionTitle title="临时合并" badge={`${merges.length} 组`} />
                 <p className="mt-1 text-[11px] text-inkDim">
-                  点「编辑」增减成员；点「自定义板块」可将其转为独立板块，之后不可解除
+                  点「编辑」增减成员；点「创建自定义板块」可将其转为独立板块，之后不可解除
                 </p>
               </div>
               {merges.length === 0 ? (
@@ -571,9 +571,9 @@ export function BoardMergeDialog({
                               type="button"
                               onClick={() => setConfirmKey(group.groupKey)}
                               title="确认为同一板块：升级为独立的自定义板块，原板块继续保留"
-                              className="rounded px-1.5 py-0.5 text-[11px] text-inkMuted hover:bg-line hover:text-ink"
+                              className="rounded px-1.5 py-0.5 text-[11px] text-accent hover:bg-accent/10"
                             >
-                              自定义板块
+                              创建自定义板块
                             </button>
                           </div>
                         </div>
@@ -674,7 +674,7 @@ export function BoardMergeDialog({
               </div>
               {customBoards.length === 0 ? (
                 <p className="rounded border border-dashed border-line px-2 py-3 text-center text-xs text-inkDim">
-                  在临时合并组上点「自定义板块」可转为独立板块
+                  在临时合并组上点「创建自定义板块」可转为独立板块
                 </p>
               ) : (
                 <ul className="flex shrink-0 flex-col gap-1">
