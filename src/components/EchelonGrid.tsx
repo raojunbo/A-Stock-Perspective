@@ -140,7 +140,7 @@ function CellContent({
     ? LIMIT_UP_STYLE_DESCRIPTIONS[cell.limitUpBoardStyle]
     : undefined;
   return (
-    <div className="flex min-h-[58px] flex-col justify-center gap-0.5 px-2 py-1.5">
+    <div className="flex min-h-[48px] flex-col justify-center gap-0.5 px-2 py-1">
       <div
         className={`flex min-w-0 items-center gap-1 text-[15px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
       >
@@ -191,7 +191,7 @@ function DataRow({
                 <CellContent cell={cell} colors={colors} recognition={recognition} />
               </div>
             ) : (
-              <div className="min-h-[58px]" />
+              <div className="min-h-[48px]" />
             )}
           </div>
         );
@@ -904,11 +904,11 @@ export function EchelonGrid({
                 }
                 className="border-b border-line/80"
               >
-                <div className="relative flex h-16 items-stretch bg-surface/90 hover:bg-line/80">
+                <div className="relative flex h-12 items-stretch bg-surface/90 hover:bg-line/80">
                 <button
                   type="button"
                   onClick={() => toggleTheme(group.key)}
-                  className="flex h-16 min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 text-left"
+                  className="flex h-12 min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 text-left"
                 >
                     <span className="flex w-full min-w-0 items-start gap-1.5">
                       <span className="mt-0.5 shrink-0 text-[13px] text-inkMuted" aria-hidden>
@@ -993,7 +993,7 @@ export function EchelonGrid({
                           onClick={(event) =>
                             openRecognitionMenu(row, event.currentTarget)
                           }
-                          className="flex min-h-[58px] cursor-pointer flex-col justify-center border-b border-line/40 py-1.5 pl-9 pr-2 last:border-b-0 hover:bg-line/40"
+                          className="flex min-h-[48px] cursor-pointer flex-col justify-center border-b border-line/40 py-1 pl-9 pr-2 last:border-b-0 hover:bg-line/40"
                           title={`${row.displayName} ${row.thscode}（点击标记辨识度）`}
                         >
                           <div className="flex min-w-0 items-center gap-1 text-[13px] font-medium text-ink">
@@ -1059,7 +1059,7 @@ export function EchelonGrid({
                           className="shrink-0 border-r border-line/30"
                           style={{ width: COL_WIDTH, flex: "0 0 auto" }}
                         >
-                          <div className="flex h-16 items-center justify-center px-1 text-[11px] text-inkDim">
+                          <div className="flex h-12 items-center justify-center px-1 text-[11px] text-inkDim">
                             {stage ? (
                               <span
                                 className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium ${STAGE_CLASS[stage]}`}
