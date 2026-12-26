@@ -15,6 +15,7 @@ import {
 } from "@/lib/board-merge";
 import { parseLimitUpBoardStyle } from "@/lib/limit-up-style";
 import {
+  CLEARED_RECOGNITION_MARK,
   normalizeRecognition,
   type BoardRecord,
   type BoardRegistry,
@@ -105,7 +106,7 @@ type StockDailyPriceRow = {
 type MarkRow = {
   board_key: string;
   thscode: string;
-  mark: Recognition;
+  mark: string;
 };
 
 type MergeRow = {
@@ -505,14 +506,22 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     if (mark) autoMarks[boardRowId(row.board_key, row.thscode)] = mark;
   }
   const userMarks: Record<string, Recognition> = {};
+  const clearedMarkIds = new Set<string>();
   for (const row of userRows) {
+    const rowId = boardRowId(row.board_key, row.thscode);
+    if (row.mark === CLEARED_RECOGNITION_MARK) {
+      clearedMarkIds.add(rowId);
+      continue;
+    }
     const mark = normalizeRecognition(row.mark);
-    if (mark) userMarks[boardRowId(row.board_key, row.thscode)] = mark;
+    if (mark) userMarks[rowId] = mark;
   }
   const initialMarks: Record<string, Recognition> = {
     ...autoMarks,
     ...userMarks,
   };
+  // 用户显式取消的标签优先于自动标记：生效值置空，但 autoMarks 保留以便「恢复自动」
+  for (const rowId of clearedMarkIds) delete initialMarks[rowId];
 
   const merges: BoardMergeGroup[] = mergeRows
     .map((row): BoardMergeGroup | null => {

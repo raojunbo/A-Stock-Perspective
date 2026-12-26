@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  CLEARED_RECOGNITION_MARK,
   RECOGNITION_VALUES,
   normalizeRecognition,
   type BoardMetaSummary,
@@ -500,7 +501,13 @@ export function EchelonGrid({
     if (!canPersistRemote || !marksUserId || !thscode) return;
     try {
       const supabase = createClient();
-      if (value) {
+      // 取消标签时若存在自动标记，则落库占位值显式覆盖；否则直接删除手动记录
+      const writeValue = value
+        ? value
+        : !restoreAuto && autoValue
+          ? CLEARED_RECOGNITION_MARK
+          : null;
+      if (writeValue) {
         void supabase
           .from("board_user_marks")
           .upsert(
@@ -508,7 +515,7 @@ export function EchelonGrid({
               user_id: marksUserId,
               board_key: boardKey,
               thscode,
-              mark: value,
+              mark: writeValue,
               updated_at: new Date().toISOString(),
             },
             { onConflict: "user_id,board_key,thscode" }
@@ -1168,7 +1175,7 @@ export function EchelonGrid({
                 onClick={() => pickRecognition(null)}
                 className="mt-0.5 flex w-full items-center rounded px-2 py-1.5 text-left text-[13px] text-inkMuted hover:bg-line/60 hover:text-ink"
               >
-                清除标记
+                取消标签
               </button>
             ) : null}
           </div>

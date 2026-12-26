@@ -68,6 +68,9 @@ export const RECOGNITION_VALUES = [
 
 export type Recognition = (typeof RECOGNITION_VALUES)[number];
 
+/** 用户手动取消标签时入库的占位值：显式覆盖系统自动标记，表示「无辨识度」 */
+export const CLEARED_RECOGNITION_MARK = "无";
+
 /** 旧版标记值兼容映射：历史数据折算到新类型（「其他」视为无标记） */
 const LEGACY_RECOGNITION_MAP: Record<string, Recognition> = {
   龙头: "板块龙",
