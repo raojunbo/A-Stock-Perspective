@@ -21,10 +21,11 @@ export type PowerChartData = {
 };
 
 const RECOGNITION_WEIGHT: Record<Recognition, number> = {
-  总龙头: 3,
-  龙头: 2,
-  卡位: 1,
-  其他: 0,
+  总龙头: 5,
+  板块龙: 4,
+  卡位龙1: 3,
+  卡位龙2: 2,
+  卡位龙3: 1,
 };
 
 function limitUpCount(row: GridRow): number {
@@ -44,7 +45,8 @@ function pickLeader(
   let bestWeight = -1;
   let bestLimitUps = -1;
   for (const row of rows) {
-    const weight = RECOGNITION_WEIGHT[recognition[row.id] ?? "其他"] ?? 0;
+    const mark = recognition[row.id];
+    const weight = mark ? RECOGNITION_WEIGHT[mark] ?? 0 : 0;
     const limitUps = limitUpCount(row);
     if (
       weight > bestWeight ||

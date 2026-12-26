@@ -14,12 +14,13 @@ import {
   type UserCustomBoard,
 } from "@/lib/board-merge";
 import { parseLimitUpBoardStyle } from "@/lib/limit-up-style";
-import type {
-  BoardRecord,
-  BoardRegistry,
-  BoardStockRecord,
-  Recognition,
-  StockDailyPrice,
+import {
+  normalizeRecognition,
+  type BoardRecord,
+  type BoardRegistry,
+  type BoardStockRecord,
+  type Recognition,
+  type StockDailyPrice,
 } from "@/lib/types";
 
 /**
@@ -500,11 +501,13 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
 
   const autoMarks: Record<string, Recognition> = {};
   for (const row of autoRows) {
-    autoMarks[boardRowId(row.board_key, row.thscode)] = row.mark;
+    const mark = normalizeRecognition(row.mark);
+    if (mark) autoMarks[boardRowId(row.board_key, row.thscode)] = mark;
   }
   const userMarks: Record<string, Recognition> = {};
   for (const row of userRows) {
-    userMarks[boardRowId(row.board_key, row.thscode)] = row.mark;
+    const mark = normalizeRecognition(row.mark);
+    if (mark) userMarks[boardRowId(row.board_key, row.thscode)] = mark;
   }
   const initialMarks: Record<string, Recognition> = {
     ...autoMarks,

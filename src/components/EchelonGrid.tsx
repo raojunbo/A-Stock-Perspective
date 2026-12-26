@@ -1,12 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type {
-  BoardMetaSummary,
-  EchelonGridData,
-  CellDisplay,
-  GridRow,
-  Recognition,
+import {
+  RECOGNITION_VALUES,
+  normalizeRecognition,
+  type BoardMetaSummary,
+  type EchelonGridData,
+  type CellDisplay,
+  type GridRow,
+  type Recognition,
 } from "@/lib/types";
 import { cellColorClass, type CellColorClass } from "@/lib/echelon";
 import {
@@ -39,13 +41,12 @@ const DEFAULT_COLLAPSE_GROUP_THRESHOLD = 40;
 /** 行数超过该阈值时默认全部折叠（TopN 官方成分多归属数据量大） */
 const DEFAULT_COLLAPSE_ROW_THRESHOLD = 600;
 
-const RECOGNITION_OPTIONS: Recognition[] = ["总龙头", "龙头", "卡位", "其他"];
-
 const RECOGNITION_STAR_CLASS: Record<Recognition, string> = {
   总龙头: "text-amber-400",
-  龙头: "text-amber-500",
-  卡位: "text-sky-400",
-  其他: "text-zinc-400",
+  板块龙: "text-amber-500",
+  卡位龙1: "text-sky-300",
+  卡位龙2: "text-sky-400",
+  卡位龙3: "text-sky-500",
 };
 
 const RECOGNITION_STORAGE_KEY = "echelon-recognition-v1";
@@ -220,7 +221,7 @@ type Props = {
   themeLifecycles?: ThemeLifecycle[];
   /** reason -> date -> 周期阶段（由盘后融合作业生成） */
   themeStages?: Map<string, Map<string, ThemeStageLabel>>;
-  /** 过滤维度：全部 / 有辨识度标记 / 仅总龙头与龙头 */
+  /** 过滤维度：全部 / 有辨识度标记 / 仅总龙头与板块龙 */
   filter?: "all" | "recognition" | "branch";
   /** 融合产物：板块汇总（今日涨停家数 / 指标 tooltip） */
   boardMeta?: Record<string, BoardMetaSummary>;
@@ -336,8 +337,15 @@ export function EchelonGrid({
       if (raw) {
         const parsed: unknown = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
+          const restored: Record<string, Recognition> = {};
+          for (const [rowId, value] of Object.entries(
+            parsed as Record<string, unknown>
+          )) {
+            const mark = normalizeRecognition(value);
+            if (mark) restored[rowId] = mark;
+          }
           setRecognition((prev) => ({
-            ...(parsed as Record<string, Recognition>),
+            ...restored,
             ...prev,
           }));
         }
@@ -399,7 +407,7 @@ export function EchelonGrid({
     const keep = (row: GridRow) => {
       const mark = recognition[row.id];
       if (!mark) return false;
-      return filter === "branch" ? mark === "总龙头" || mark === "龙头" : true;
+      return filter === "branch" ? mark === "总龙头" || mark === "板块龙" : true;
     };
     return themeGroups
       .map((group) => ({
@@ -461,7 +469,7 @@ export function EchelonGrid({
   const openRecognitionMenu = useCallback((row: GridRow, el: HTMLElement) => {
     const rect = el.getBoundingClientRect();
     const MENU_WIDTH = 148;
-    const MENU_HEIGHT = 208;
+    const MENU_HEIGHT = 288;
     const left = Math.max(
       8,
       Math.min(rect.left, window.innerWidth - MENU_WIDTH - 8)
@@ -870,7 +878,7 @@ export function EchelonGrid({
               {filter === "branch" ? "暂无龙头类标记" : "暂无辨识度标记"}
             </p>
             <p className="mt-2 text-[13px] text-inkDim">
-              将筛选切回「全部」，点击股票即可标记总龙头 / 龙头 / 卡位。
+              将筛选切回「全部」，点击股票即可标记总龙头 / 板块龙 / 卡位龙1～3。
             </p>
           </div>
         ) : (
@@ -1124,7 +1132,7 @@ export function EchelonGrid({
             <div className="truncate px-2 pb-1 text-[11px] text-inkDim/70">
               {menu.name}
             </div>
-            {RECOGNITION_OPTIONS.map((option) => {
+            {RECOGNITION_VALUES.map((option) => {
               const active = recognition[menu.rowId] === option;
               return (
                 <button

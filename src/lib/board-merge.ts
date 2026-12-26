@@ -69,10 +69,11 @@ export const CUSTOM_BOARDS_STORAGE_KEY = "echelon-custom-boards-v1";
 
 /** 辨识度强弱，用于合并后同一股票的多板块标记择优 */
 const RECOGNITION_RANK: Record<Recognition, number> = {
-  总龙头: 3,
-  龙头: 2,
-  卡位: 1,
-  其他: 0,
+  总龙头: 5,
+  板块龙: 4,
+  卡位龙1: 3,
+  卡位龙2: 2,
+  卡位龙3: 1,
 };
 
 /** 一组板块的稳定标识（成员顺序无关） */

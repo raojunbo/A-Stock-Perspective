@@ -58,7 +58,29 @@ export type CellDisplay = {
 };
 
 /** 个股辨识度（人工标记，后续由盘后作业自动生成） */
-export type Recognition = "总龙头" | "龙头" | "卡位" | "其他";
+export const RECOGNITION_VALUES = [
+  "总龙头",
+  "板块龙",
+  "卡位龙1",
+  "卡位龙2",
+  "卡位龙3",
+] as const;
+
+export type Recognition = (typeof RECOGNITION_VALUES)[number];
+
+/** 旧版标记值兼容映射：历史数据折算到新类型（「其他」视为无标记） */
+const LEGACY_RECOGNITION_MAP: Record<string, Recognition> = {
+  龙头: "板块龙",
+  卡位: "卡位龙1",
+};
+
+export function normalizeRecognition(value: unknown): Recognition | null {
+  if (typeof value !== "string") return null;
+  if ((RECOGNITION_VALUES as readonly string[]).includes(value)) {
+    return value as Recognition;
+  }
+  return LEGACY_RECOGNITION_MAP[value] ?? null;
+}
 
 export type GridRow = {
   id: string;

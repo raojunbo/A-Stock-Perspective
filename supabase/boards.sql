@@ -94,7 +94,7 @@ grant all on public.stock_daily_prices to service_role;
 create table if not exists public.board_auto_marks (
   board_key text not null references public.board_registry(board_key) on delete cascade,
   thscode text not null,
-  mark text not null check (mark in ('总龙头','龙头','卡位','其他')),
+  mark text not null check (mark in ('总龙头','板块龙','卡位龙1','卡位龙2','卡位龙3')),
   rule text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
@@ -115,7 +115,7 @@ create table if not exists public.board_user_marks (
   user_id uuid not null references auth.users(id) on delete cascade,
   board_key text not null references public.board_registry(board_key) on delete cascade,
   thscode text not null,
-  mark text not null check (mark in ('总龙头','龙头','卡位','其他')),
+  mark text not null check (mark in ('总龙头','板块龙','卡位龙1','卡位龙2','卡位龙3')),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   primary key (user_id, board_key, thscode)
@@ -511,3 +511,21 @@ begin
   end if;
 end;
 $$;
+
+-- 辨识度标记类型调整：总龙头 / 板块龙 / 卡位龙1 / 卡位龙2 / 卡位龙3
+-- 旧值折算：龙头 → 板块龙，卡位 → 卡位龙1，其他 → 删除
+update public.board_auto_marks set mark = '板块龙' where mark = '龙头';
+update public.board_auto_marks set mark = '卡位龙1' where mark = '卡位';
+delete from public.board_auto_marks where mark = '其他';
+update public.board_user_marks set mark = '板块龙' where mark = '龙头';
+update public.board_user_marks set mark = '卡位龙1' where mark = '卡位';
+delete from public.board_user_marks where mark = '其他';
+
+alter table public.board_auto_marks drop constraint if exists board_auto_marks_mark_check;
+alter table public.board_auto_marks
+  add constraint board_auto_marks_mark_check
+  check (mark in ('总龙头','板块龙','卡位龙1','卡位龙2','卡位龙3'));
+alter table public.board_user_marks drop constraint if exists board_user_marks_mark_check;
+alter table public.board_user_marks
+  add constraint board_user_marks_mark_check
+  check (mark in ('总龙头','板块龙','卡位龙1','卡位龙2','卡位龙3'));
