@@ -53,6 +53,25 @@ const RECOGNITION_TAG_CLASS: Record<Recognition, string> = {
 
 const RECOGNITION_STORAGE_KEY = "echelon-recognition-v1";
 const FAVORITES_STORAGE_KEY = "echelon-board-favorites-v1";
+const STOCK_ORDER_STORAGE_KEY = "echelon-stock-order-v1";
+
+/** 按用户自定义 thscode 顺序稳定排序；未记录的新股票保持原顺序排在后面 */
+function orderRowsByUser(rows: GridRow[], order?: string[]): GridRow[] {
+  if (!order || order.length === 0) return rows;
+  const indexByCode = new Map<string, number>();
+  order.forEach((thscode, index) => {
+    if (!indexByCode.has(thscode)) indexByCode.set(thscode, index);
+  });
+  const last = Number.MAX_SAFE_INTEGER;
+  return rows
+    .map((row, index) => ({
+      row,
+      index,
+      rank: indexByCode.get(row.thscode) ?? last,
+    }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((item) => item.row);
+}
 
 /** 板块标题上的特别关注星标：未关注灰色描边，已关注黄色实心 */
 function FollowStar({ followed }: { followed: boolean }) {
@@ -215,6 +234,8 @@ type Props = {
   merges?: BoardMergeGroup[];
   /** 当前用户特别关注的板块 key（用于列表置顶）；无用户时降级为本地 localStorage */
   initialFavorites?: string[];
+  /** 当前用户板块内股票自定义顺序（boardKey -> thscode 数组）；无用户时降级为本地 localStorage */
+  initialStockOrder?: Record<string, string[]>;
 };
 
 export function EchelonGrid({
@@ -229,8 +250,14 @@ export function EchelonGrid({
   marksUserId,
   merges,
   initialFavorites,
+  initialStockOrder,
 }: Props) {
   const { days, rows } = data;
+  const [stockOrder, setStockOrder] = useState<Record<string, string[]>>(() => ({
+    ...(initialStockOrder ?? {}),
+  }));
+  const stockOrderRef = useRef(stockOrder);
+  const stockOrderLoaded = useRef(false);
   const mergeByGroupKey = useMemo(() => {
     const map = new Map<string, BoardMergeGroup>();
     for (const group of merges ?? []) map.set(group.groupKey, group);
@@ -257,9 +284,9 @@ export function EchelonGrid({
     }
     return order.map((themeName) => ({
       key: themeName,
-      rows: map.get(themeName)!,
+      rows: orderRowsByUser(map.get(themeName)!, stockOrder[themeName]),
     }));
-  }, [rows]);
+  }, [rows, stockOrder]);
 
   const [collapsed, setCollapsed] = useState<Set<string>>(() => {
     // 真实数据板块多或行数大时默认折叠，先看板块全景，点击逐个展开
@@ -379,6 +406,48 @@ export function EchelonGrid({
   }, [favorites, canPersistRemote]);
 
   const followedSet = useMemo(() => new Set(favorites), [favorites]);
+
+  useEffect(() => {
+    if (canPersistRemote) {
+      stockOrderLoaded.current = true;
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(STOCK_ORDER_STORAGE_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          const restored: Record<string, string[]> = {};
+          for (const [boardKey, value] of Object.entries(
+            parsed as Record<string, unknown>
+          )) {
+            if (Array.isArray(value)) {
+              restored[boardKey] = value.filter(
+                (code): code is string => typeof code === "string" && code !== ""
+              );
+            }
+          }
+          setStockOrder((prev) => ({ ...restored, ...prev }));
+        }
+      }
+    } catch {
+      // 本地排序记录损坏时忽略
+    }
+    stockOrderLoaded.current = true;
+  }, [canPersistRemote]);
+
+  useEffect(() => {
+    stockOrderRef.current = stockOrder;
+    if (!stockOrderLoaded.current || canPersistRemote) return;
+    try {
+      window.localStorage.setItem(
+        STOCK_ORDER_STORAGE_KEY,
+        JSON.stringify(stockOrder)
+      );
+    } catch {
+      // 隐私模式等无法写入时忽略
+    }
+  }, [stockOrder, canPersistRemote]);
 
   const groups = useMemo(() => {
     if (filter === "all") return themeGroups;
@@ -512,6 +581,133 @@ export function EchelonGrid({
         "[marks] 标记写入异常：",
         error instanceof Error ? error.message : error
       );
+    }
+  };
+
+  /** 将某板块当前可见行的新顺序写回完整行顺序（保留被筛选隐藏行的位置） */
+  const updateStockOrder = (boardKey: string, visibleOrder: string[]) => {
+    const baseRows = rows.filter((row) => row.themeName === boardKey);
+    const currentCodes = orderRowsByUser(
+      baseRows,
+      stockOrderRef.current[boardKey]
+    ).map((row) => row.thscode);
+    const visibleSet = new Set(visibleOrder);
+    const iterator = visibleOrder[Symbol.iterator]();
+    const nextFull = currentCodes.map((code) => {
+      if (!visibleSet.has(code)) return code;
+      const next = iterator.next();
+      return next.done ? code : next.value;
+    });
+    const next = { ...stockOrderRef.current, [boardKey]: nextFull };
+    stockOrderRef.current = next;
+    setStockOrder(next);
+  };
+
+  const persistStockOrder = (boardKey: string, orderedCodes: string[]) => {
+    if (!canPersistRemote || !marksUserId || orderedCodes.length === 0) return;
+    try {
+      const supabase = createClient();
+      const now = new Date().toISOString();
+      void supabase
+        .from("board_user_stock_order")
+        .upsert(
+          orderedCodes.map((thscode, index) => ({
+            user_id: marksUserId,
+            board_key: boardKey,
+            thscode,
+            sort_index: index,
+            updated_at: now,
+          })),
+          { onConflict: "user_id,board_key,thscode" }
+        )
+        .then(({ error }) => {
+          if (error) console.warn("[stock-order] 保存股票排序失败：", error.message);
+        });
+    } catch (error) {
+      console.warn(
+        "[stock-order] 股票排序写入异常：",
+        error instanceof Error ? error.message : error
+      );
+    }
+  };
+
+  const [draggingStock, setDraggingStock] = useState<{
+    boardKey: string;
+    thscode: string;
+  } | null>(null);
+  const stockDragRef = useRef<{
+    pointerId: number;
+    boardKey: string;
+    thscode: string;
+    startY: number;
+    moved: boolean;
+    visibleIds: string[];
+  } | null>(null);
+
+  const startStockDrag = (
+    event: React.PointerEvent<HTMLElement>,
+    boardKey: string,
+    row: GridRow,
+    visibleRows: GridRow[]
+  ) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    stockDragRef.current = {
+      pointerId: event.pointerId,
+      boardKey,
+      thscode: row.thscode,
+      startY: event.clientY,
+      moved: false,
+      visibleIds: visibleRows.map((item) => item.thscode),
+    };
+  };
+
+  const moveStockDrag = (event: React.PointerEvent<HTMLElement>) => {
+    const drag = stockDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.moved) {
+      if (Math.abs(event.clientY - drag.startY) < 4) return;
+      drag.moved = true;
+      setDraggingStock({ boardKey: drag.boardKey, thscode: drag.thscode });
+    }
+    const rowElements = Array.from(
+      document.querySelectorAll<HTMLElement>("[data-stock-board]")
+    ).filter((el) => el.dataset.stockBoard === drag.boardKey);
+    const others = rowElements.filter(
+      (el) => el.dataset.stockThscode !== drag.thscode
+    );
+    let insertAt = others.length;
+    for (let index = 0; index < others.length; index += 1) {
+      const rect = others[index].getBoundingClientRect();
+      if (event.clientY < rect.top + rect.height / 2) {
+        insertAt = index;
+        break;
+      }
+    }
+    const nextIds = others
+      .map((el) => el.dataset.stockThscode ?? "")
+      .filter((code) => code !== "");
+    nextIds.splice(insertAt, 0, drag.thscode);
+    if (nextIds.join("\u0000") === drag.visibleIds.join("\u0000")) return;
+    drag.visibleIds = nextIds;
+    updateStockOrder(drag.boardKey, nextIds);
+  };
+
+  const endStockDrag = (event: React.PointerEvent<HTMLElement>) => {
+    const drag = stockDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const el = event.currentTarget;
+    if (el.hasPointerCapture(event.pointerId)) {
+      el.releasePointerCapture(event.pointerId);
+    }
+    stockDragRef.current = null;
+    setDraggingStock(null);
+    if (!drag.moved) return;
+    const ordered = stockOrderRef.current[drag.boardKey];
+    if (ordered && ordered.length > 0) {
+      persistStockOrder(drag.boardKey, ordered);
     }
   };
 
@@ -975,10 +1171,17 @@ export function EchelonGrid({
                       return (
                         <div
                           key={`${row.id}-label`}
+                          data-stock-board={group.key}
+                          data-stock-thscode={row.thscode}
                           onClick={(event) =>
                             openRecognitionMenu(row, event.currentTarget)
                           }
-                          className="flex min-h-[48px] cursor-pointer flex-col justify-center border-b border-line/40 py-1 pl-9 pr-2 last:border-b-0 hover:bg-line/40"
+                          className={`group/row relative flex min-h-[48px] cursor-pointer flex-col justify-center border-b border-line/40 py-1 pl-9 pr-6 last:border-b-0 hover:bg-line/40 ${
+                            draggingStock?.boardKey === group.key &&
+                            draggingStock.thscode === row.thscode
+                              ? "bg-accent/10 ring-1 ring-accent/40"
+                              : ""
+                          }`}
                           title={`${row.displayName} ${row.thscode}（点击标记辨识度）`}
                         >
                           <div className="flex min-w-0 items-center gap-1 text-[13px] font-medium text-ink">
@@ -995,6 +1198,38 @@ export function EchelonGrid({
                             {indexInGroup === 0 ? "龙头" : `第 ${indexInGroup + 1} 梯`} ·{" "}
                             {row.thscode.slice(0, 6)}
                           </div>
+                          <button
+                            type="button"
+                            aria-label={`拖动调整 ${row.displayName} 顺序`}
+                            title="拖动调整顺序"
+                            onClick={(event) => event.stopPropagation()}
+                            onPointerDown={(event) =>
+                              startStockDrag(event, group.key, row, group.rows)
+                            }
+                            onPointerMove={moveStockDrag}
+                            onPointerUp={endStockDrag}
+                            onPointerCancel={endStockDrag}
+                            className={`absolute right-1 top-1/2 flex h-6 w-4 -translate-y-1/2 touch-none select-none items-center justify-center rounded text-inkDim transition-opacity hover:bg-line/60 hover:text-ink [@media(hover:none)]:opacity-100 ${
+                              draggingStock?.boardKey === group.key &&
+                              draggingStock.thscode === row.thscode
+                                ? "cursor-grabbing opacity-100"
+                                : "cursor-grab opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100"
+                            }`}
+                          >
+                            <svg
+                              viewBox="0 0 10 16"
+                              className="h-3.5 w-3.5"
+                              fill="currentColor"
+                              aria-hidden
+                            >
+                              <circle cx="2" cy="3" r="1.3" />
+                              <circle cx="8" cy="3" r="1.3" />
+                              <circle cx="2" cy="8" r="1.3" />
+                              <circle cx="8" cy="8" r="1.3" />
+                              <circle cx="2" cy="13" r="1.3" />
+                              <circle cx="8" cy="13" r="1.3" />
+                            </svg>
+                          </button>
                         </div>
                       );
                     })

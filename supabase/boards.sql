@@ -529,3 +529,32 @@ alter table public.board_user_marks drop constraint if exists board_user_marks_m
 alter table public.board_user_marks
   add constraint board_user_marks_mark_check
   check (mark in ('总龙头','板块龙','卡位龙1','卡位龙2','卡位龙3','无'));
+
+-- 用户级板块内股票自定义排序：只影响本人视图（左栏股票行顺序与右侧数据行对齐）
+-- 不建到 board_registry 的外键：合并/自定义板块使用虚拟 key（merge: / custom:）
+create table if not exists public.board_user_stock_order (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  board_key text not null,
+  thscode text not null,
+  sort_index int not null,
+  updated_at timestamptz not null default now(),
+  primary key (user_id, board_key, thscode)
+);
+
+alter table public.board_user_stock_order enable row level security;
+
+drop policy if exists "board_user_stock_order_select_own" on public.board_user_stock_order;
+create policy "board_user_stock_order_select_own" on public.board_user_stock_order
+  for select using (auth.uid() = user_id);
+drop policy if exists "board_user_stock_order_insert_own" on public.board_user_stock_order;
+create policy "board_user_stock_order_insert_own" on public.board_user_stock_order
+  for insert with check (auth.uid() = user_id);
+drop policy if exists "board_user_stock_order_update_own" on public.board_user_stock_order;
+create policy "board_user_stock_order_update_own" on public.board_user_stock_order
+  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists "board_user_stock_order_delete_own" on public.board_user_stock_order;
+create policy "board_user_stock_order_delete_own" on public.board_user_stock_order
+  for delete using (auth.uid() = user_id);
+
+grant select, insert, update, delete on public.board_user_stock_order to authenticated;
+grant all on public.board_user_stock_order to service_role;

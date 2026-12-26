@@ -49,6 +49,8 @@ export type BoardPageData = {
   customBoardStocks: CustomBoardStockRecord[];
   /** 当前用户特别关注的板块 key（用于列表置顶；未登录时为空，页面改用 localStorage） */
   favoriteKeys: string[];
+  /** 当前用户板块内股票自定义顺序：board_key -> 按 sort_index 升序的 thscode（未登录时为空，页面改用 localStorage） */
+  stockOrder: Record<string, string[]>;
 };
 
 const EMPTY: BoardPageData = {
@@ -62,6 +64,7 @@ const EMPTY: BoardPageData = {
   customBoards: [],
   customBoardStocks: [],
   favoriteKeys: [],
+  stockOrder: {},
 };
 
 type BoardRegistryRow = {
@@ -135,6 +138,12 @@ type UserCustomBoardStockRow = {
 
 type FavoriteRow = {
   board_key: string;
+};
+
+type StockOrderRow = {
+  board_key: string;
+  thscode: string;
+  sort_index: number;
 };
 
 function num(value: unknown, fallback = 0): number {
@@ -370,6 +379,28 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
         ).then((rows) => rows.map((row) => row.board_key))
       : []
   );
+  const userStockOrderPromise: Promise<StockOrderRow[]> = userIdPromise.then((userId) =>
+    userId
+      ? safeQuery<StockOrderRow>("board_user_stock_order", (from, to, withCount) =>
+          supabase
+            .from("board_user_stock_order")
+            .select(
+              "board_key, thscode, sort_index",
+              withCount ? { count: "exact" } : undefined
+            )
+            .eq("user_id", userId)
+            .order("board_key", { ascending: true })
+            .order("sort_index", { ascending: true })
+            .order("thscode", { ascending: true })
+            .range(from, to)
+            .then((res) => ({
+              data: res.data as StockOrderRow[] | null,
+              error: res.error,
+              count: res.count,
+            }))
+        )
+      : []
+  );
   const customBoardsPromise: Promise<UserCustomBoardRow[]> = userIdPromise.then(
     (userId) =>
       userId
@@ -456,6 +487,7 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     customBoardRows,
     customBoardStockRows,
     favoriteKeys,
+    stockOrderRows,
     priceRows,
     userId,
   ] = await Promise.all([
@@ -467,6 +499,7 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     customBoardsPromise,
     customBoardStocksPromise,
     userFavoritesPromise,
+    userStockOrderPromise,
     priceRowsPromise,
     userIdPromise,
   ]);
@@ -563,6 +596,13 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     })
     .filter((item): item is CustomBoardStockRecord => item !== null);
 
+  const stockOrder: Record<string, string[]> = {};
+  for (const row of stockOrderRows) {
+    const list = stockOrder[row.board_key];
+    if (list) list.push(row.thscode);
+    else stockOrder[row.board_key] = [row.thscode];
+  }
+
   return {
     registry,
     boardStocks,
@@ -574,5 +614,6 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     customBoards,
     customBoardStocks,
     favoriteKeys,
+    stockOrder,
   };
 });

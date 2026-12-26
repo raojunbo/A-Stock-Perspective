@@ -66,6 +66,8 @@ type Props = {
   initialCustomBoardStocks?: CustomBoardStockRecord[];
   /** 当前用户特别关注的板块 key（登录用户来自库，未登录来自 localStorage） */
   initialFavorites?: string[];
+  /** 当前用户板块内股票自定义顺序（登录用户来自库，未登录来自 localStorage） */
+  initialStockOrder?: Record<string, string[]>;
 };
 
 type FilterMode = "all" | "recognition";
@@ -105,6 +107,7 @@ export function EchelonWorkbench({
   initialCustomBoards,
   initialCustomBoardStocks,
   initialFavorites,
+  initialStockOrder,
 }: Props) {
   const [presetId, setPresetId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
   const [filter, setFilter] = useState<FilterMode>("all");
@@ -887,6 +890,7 @@ export function EchelonWorkbench({
           marksUserId={marksUserId}
           merges={displayGroups}
           initialFavorites={initialFavorites}
+          initialStockOrder={initialStockOrder}
         />
       )}
 
