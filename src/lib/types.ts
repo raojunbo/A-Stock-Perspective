@@ -100,14 +100,14 @@ export type EchelonGridData = {
   rows: GridRow[];
 };
 
-/** 板块情绪周期阶段（数据驱动，由盘后融合作业生成） */
+/** 板块情绪周期阶段（用户点击日期格手填，6 档） */
 export const THEME_STAGES = [
   "启动",
   "发酵",
-  "加速",
-  "高位分歧1",
-  "高位分歧2",
-  "高位分歧3",
+  "高潮",
+  "分歧",
+  "退潮",
+  "冰点",
 ] as const;
 
 export type ThemeStageLabel = (typeof THEME_STAGES)[number];
@@ -175,7 +175,6 @@ export type BoardMetaSummary = {
   latestMaxBoard: number;
   latestAliveCount: number;
   latestSealRate: number;
-  latestStage?: ThemeStageLabel;
   peakCount: number;
 };
 
@@ -209,8 +208,6 @@ export type MarketSnapshot = {
   /** 当日涨停原因聚类板块（≥4 家分词，一 token 一板块），按家数降序 */
   boardOrder?: string[];
   boardMeta?: Record<string, BoardMetaSummary>;
-  /** 板块 -> 日期 -> 数据驱动的周期阶段 */
-  boardStages?: Record<string, Record<string, ThemeStageLabel>>;
   /** 每日行情价格（用于生命周期回撤计算，不写入 fusion.json） */
   stockPricesByDay?: Record<string, Record<string, StockDailyPrice>>;
 };

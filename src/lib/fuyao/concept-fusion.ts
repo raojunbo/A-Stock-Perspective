@@ -20,7 +20,8 @@ import type {
  * - 板块来源：当日涨停原因拆词聚类（≥4 家成组），一 token 一板块（不做任何语义归并）；
  *   板块成员 = 当日涨停原因含该分词的个股（一股多分词多归属，家数按股票去重）。
  * - 板块库：成组的分词按「同名 + 轮次」实例化为板块实例（boardKey = `${name}@${startDate}`），
- *   启动日自首次成组日向前回看该分词首次有效涨停日（最多 START_BACKFILL_TRADING_DAYS 个交易日），
+ *   启动日自首次成组日向前回看「板块成员个股」首次有效涨停日（最多 START_BACKFILL_TRADING_DAYS 个交易日），
+ *   成员入池日同样按成员个股在板块存续期内的最早有效涨停日回填（含成组前涨停），
  *   合并已有 registry（已有实例一律保留，旧口径实例原地前移 startDate），按龙头回撤 50% 结束跟踪。
  * - 验证层：板块实例区间内计算涨停梯队、最高板、活口、封板率 → 数据驱动周期阶段。
  * - 分词台账：逐日全部 token 统计（含噪声过滤 / 未达阈值），由 market-data 落盘供分词优化回溯。
@@ -117,6 +118,8 @@ export type BoardDailyStat = {
   firstBoardCount: number;
   continuedCount: number;
   maxBoard: number;
+  /** 当日锚定高度：锚点个股当日连板数（未涨停 0）；未标记时缺省取 maxBoard */
+  anchorHeight?: number;
   /** 连板梯队：{ "1": 10, "2": 3, ... } */
   ladder: Record<string, number>;
   /** 活口：今日涨停且昨日也在该板块涨停 */
@@ -124,60 +127,106 @@ export type BoardDailyStat = {
   brokeCount: number;
   /** 封板率 = limitUpCount / (limitUpCount + brokeCount) */
   sealRate: number;
-  stage?: ThemeStageLabel;
 };
 
+/** 高潮确认门槛：锚定高度抬升且达到该板数 → 高潮 */
+export const CLIMAX_MIN_BOARD = 4;
+/** 锚定高度回落到本轮峰值该比例及以下（向下取整）→ 直接判退潮 */
+export const PEAK_COLLAPSE_RATIO = 0.5;
+/** 到过高位后锚定高度连续回落达到该天数 → 退潮 */
+export const FALL_STREAK_LIMIT = 2;
+
+export type BoardStageState = {
+  /** 本轮锚定高度峰值（最高连板数） */
+  peakMaxBoard: number;
+  /** 本轮是否到过高位（出现过「高潮」） */
+  highReached: boolean;
+  /** 锚定高度连续回落/断板天数 */
+  fallStreak: number;
+  prevStage?: ThemeStageLabel;
+  /** 本轮经历交易日数（含当日，自 startDate 起） */
+  cycleDays: number;
+};
+
+export function createBoardStageState(): BoardStageState {
+  return {
+    peakMaxBoard: 0,
+    highReached: false,
+    fallStreak: 0,
+    prevStage: undefined,
+    cycleDays: 0,
+  };
+}
+
+/** 锚定高度：优先取锚点个股当日连板数，未标记时取板块当日最高板 */
+function statHeight(stat: BoardDailyStat | undefined): number {
+  if (!stat) return 0;
+  return stat.anchorHeight ?? stat.maxBoard;
+}
+
 /**
- * 数据驱动的板块周期阶段：
- * 前一日无涨停 → 启动；家数/最高板下降或封板率 < 0.6 → 高位分歧1/2/3；
- * 最高板上升或家数 ≥ 前日 1.3 倍 → 加速；家数上升 → 发酵；
- * 家数/最高板持平：前一日分歧 → 发酵（修复），否则沿用前一日阶段。
- * 注：炸板池无涨停原因字段，brokeCount 恒 0、封板率恒 1（数据源限制），分歧仅由家数/最高板驱动。
+ * 以板块龙头连板高度为锚的周期阶段（5 档）：
+ * - 0 家涨停 / 生命周期结束日 / 锚点断板且未到高位 → 退潮；
+ * - 锚点高度抬升：< 高潮门槛 → 发酵，≥ 高潮门槛 → 高潮（首次高潮即「到过高位」）；
+ * - 到过高位后回落/断板：首日 → 分歧，连续回落 ≥ 2 日或高度腰斩 → 退潮；
+ * - 高度持平：分歧后走平 → 发酵（修复），否则沿用前一阶段（高潮延续等）；
+ * - 本轮首个活跃日 / 断板后重新涨停 → 启动；峰值与高位标记断板不清零。
+ * 注：涨停家数不参与幅度判定，仅用 limitUpCount === 0 判断当日板块无涨停。
  */
 export function computeBoardStage(
   stat: BoardDailyStat,
   prev: BoardDailyStat | undefined,
-  state: { divergenceStreak: number; prevStage?: ThemeStageLabel }
-): ThemeStageLabel | undefined {
-  if (stat.limitUpCount === 0) {
-    state.divergenceStreak = 0;
+  state: BoardStageState,
+  options?: { ended?: boolean; restart?: boolean }
+): ThemeStageLabel {
+  if (options?.restart) {
+    // 锚点个股首次涨停日：高度口径切换为锚点个股，重置高度状态（cycleDays 继续累计）
+    state.peakMaxBoard = 0;
+    state.highReached = false;
+    state.fallStreak = 0;
     state.prevStage = undefined;
-    return undefined;
   }
+  const height = statHeight(stat);
+  const prevHeight = statHeight(prev);
   let stage: ThemeStageLabel;
-  if (!prev || prev.limitUpCount === 0) {
-    state.divergenceStreak = 0;
+  if (stat.limitUpCount === 0 || options?.ended) {
+    stage = "退潮";
+    state.fallStreak += 1;
+  } else if (height === 0) {
+    // 锚点个股断板，板块仍有其他涨停
+    state.fallStreak += 1;
+    stage = state.highReached
+      ? state.fallStreak >= FALL_STREAK_LIMIT
+        ? "退潮"
+        : "分歧"
+      : "退潮";
+  } else if (options?.restart || !prev || prevHeight === 0) {
+    // 本轮首个活跃日 / 锚点切换日 / 断板后重新涨停
     stage = "启动";
-  } else {
-    const countDown = stat.limitUpCount < prev.limitUpCount;
-    const countUp = stat.limitUpCount > prev.limitUpCount;
-    const boardDown = stat.maxBoard < prev.maxBoard;
-    const boardUp = stat.maxBoard > prev.maxBoard;
-    if (countDown || boardDown || stat.sealRate < 0.6) {
-      state.divergenceStreak += 1;
-      if (boardDown && stat.aliveCount <= 1) {
-        state.divergenceStreak = Math.max(state.divergenceStreak, 3);
-      }
-      stage =
-        state.divergenceStreak <= 1
-          ? "高位分歧1"
-          : state.divergenceStreak === 2
-            ? "高位分歧2"
-            : "高位分歧3";
+    state.fallStreak = 0;
+  } else if (height > prevHeight) {
+    state.fallStreak = 0;
+    stage = height >= CLIMAX_MIN_BOARD ? "高潮" : "发酵";
+  } else if (height < prevHeight) {
+    state.fallStreak += 1;
+    if (!state.highReached) {
+      stage = height <= 1 ? "退潮" : "发酵";
     } else {
-      state.divergenceStreak = 0;
-      if (boardUp || stat.limitUpCount >= prev.limitUpCount * 1.3) {
-        stage = "加速";
-      } else if (countUp) {
-        stage = "发酵";
-      } else if (state.prevStage?.startsWith("高位分歧")) {
-        stage = "发酵";
-      } else {
-        stage = state.prevStage ?? "发酵";
-      }
+      const collapsed =
+        height <= Math.floor(state.peakMaxBoard * PEAK_COLLAPSE_RATIO);
+      stage =
+        state.fallStreak >= FALL_STREAK_LIMIT || collapsed ? "退潮" : "分歧";
     }
+  } else {
+    // 高度持平
+    state.fallStreak = 0;
+    if (state.prevStage === "分歧") stage = "发酵";
+    else stage = state.prevStage ?? "发酵";
   }
   state.prevStage = stage;
+  state.cycleDays += 1;
+  state.peakMaxBoard = Math.max(state.peakMaxBoard, height);
+  if (stage === "高潮") state.highReached = true;
   return stage;
 }
 
@@ -269,7 +318,7 @@ export function sortBoardMetaEntries(
 
 type LifecycleCandidate = {
   name: string;
-  /** 启动日：首次成组日向前回看窗口内，该分词首次出现有效涨停的日期 */
+  /** 启动日：首次成组日向前回看窗口内，板块成员个股首次出现有效涨停的日期 */
   startDate: string;
   /** 首次成组日（旧口径的 startDate，用于识别并迁移旧板块实例） */
   firstGroupedDate: string;
@@ -327,16 +376,37 @@ function buildLifecycleCandidates(
     if (groupedDates.length === 0) continue;
     const firstGroupedDate = groupedDates[0];
     const firstGroupedIndex = dayIndexByDate.get(firstGroupedDate) ?? 0;
-    // 启动日向前回看：成组日之前该分词已有个股涨停的日子也算板块起点（不跨生命周期轮次、不越出当前窗口）
-    const lookbackStartDate =
-      days[Math.max(0, firstGroupedIndex - START_BACKFILL_TRADING_DAYS)]?.date ??
-      firstGroupedDate;
+    const endIndex = dayIndexByDate.get(end) ?? days.length - 1;
+    // 板块成员 = 本轮存续期内涨停原因含该分词的个股
+    const memberCodes = new Set<string>();
+    for (let index = 0; index <= endIndex; index += 1) {
+      const date = days[index].date;
+      if (date < lc.startDate || date > end) continue;
+      for (const item of tokenLimitUpByDay[date] ?? []) {
+        if (item.limit_up_reason === lc.reason) memberCodes.add(item.thscode);
+      }
+    }
+    // 同分词上一轮结束日：回看不跨上一轮，避免把上一轮成员的涨停算进本轮
+    let prevEndDate: string | undefined;
+    for (const other of lifecycles) {
+      if (other.reason !== lc.reason || other.startDate >= lc.startDate) continue;
+      if (other.endDate && (!prevEndDate || other.endDate > prevEndDate)) {
+        prevEndDate = other.endDate;
+      }
+    }
+    // 启动日按成员个股向前回看：成组日前（最多 START_BACKFILL_TRADING_DAYS 个交易日）成员个股出现过有效涨停的最早日期
     let startDate = firstGroupedDate;
-    for (let index = 0; index <= firstGroupedIndex; index += 1) {
+    const lookbackStartIndex = Math.max(
+      0,
+      firstGroupedIndex - START_BACKFILL_TRADING_DAYS
+    );
+    for (let index = lookbackStartIndex; index <= firstGroupedIndex; index += 1) {
       const day = days[index];
-      if (day.date < lc.startDate || day.date < lookbackStartDate) continue;
-      const activeItems = tokenLimitUpByDay[day.date] ?? [];
-      if (activeItems.some((item) => item.limit_up_reason === lc.reason)) {
+      if (prevEndDate && day.date <= prevEndDate) continue;
+      const hitMember = poolsByDay[index].limitUp.some(
+        (item) => isActiveLimitUpItem(item) && memberCodes.has(item.thscode)
+      );
+      if (hitMember) {
         startDate = day.date;
         break;
       }
@@ -481,7 +551,6 @@ export type ConceptFusionResult = {
   themeBoards: ThemeBoardMap;
   boardOrder: string[];
   boardMeta: Record<string, BoardMetaSummary>;
-  boardStages: Record<string, Record<string, ThemeStageLabel>>;
   /** 合并后的板块库（全部实例，含历史） */
   boardRegistry: BoardRegistry;
   /** 板块实例下的跟踪股票池（入池后永久保留） */
@@ -494,9 +563,9 @@ export type ConceptFusionResult = {
  * 融合主流程：
  * 1. 逐日分词台账（grouped 即聚类组）
  * 2. 分词生命周期 + 合并已有板块库 → 板块实例（boardKey）
- * 3. 每个实例区间内回溯计算日度统计与周期阶段
+ * 3. 每个实例区间内回溯计算日度统计
  * 4. 实例成员写入 limitUpByDay（boardKey 写入 limit_up_reason，多归属）+ boardStocks 入池
- * 5. themeBoards / boardMeta / boardStages 产出
+ * 5. themeBoards / boardMeta 产出
  */
 export function buildConceptFusion(input: {
   days: TradingDay[];
@@ -550,21 +619,70 @@ export function buildConceptFusion(input: {
     return true;
   };
 
-  // 3 板块实例日度统计 + 周期阶段
+  // 每日有效涨停个股（不限涨停原因）：成员回填入池日与日度统计均按成员个股口径
+  const activeLimitUpByDay: Map<string, LimitUpPoolItem>[] = days.map((_, index) => {
+    const map = new Map<string, LimitUpPoolItem>();
+    for (const item of poolsByDay[index].limitUp) {
+      if (isActiveLimitUpItem(item)) map.set(item.thscode, item);
+    }
+    return map;
+  });
+
+  // 3 板块实例日度统计
   const statsByBoard = new Map<string, BoardDailyStat[]>();
-  const boardStages: Record<string, Record<string, ThemeStageLabel>> = {};
   const boardStocks: BoardStockRecord[] = [];
   const boardStocksSeen = new Set<string>();
+  /** 每个板块实例的成员入池日（含成组前回填）：boardKey → thscode → joinedDate */
+  const memberJoinedByBoard = new Map<string, Map<string, string>>();
 
   for (const record of windowInstances) {
-    const stats: BoardDailyStat[] = [];
-    const stagesByDate: Record<string, ThemeStageLabel> = {};
-    const state = { divergenceStreak: 0, prevStage: undefined as ThemeStageLabel | undefined };
-    let prevCodes: Set<string> | null = null;
+    const spanIndices: number[] = [];
+    const memberBase = new Map<string, LimitUpPoolItem>();
     days.forEach((day, index) => {
       if (!inSpan(record, day.date)) return;
-      const members = membersOf(index, record.name);
-      const active = members.filter((item) => isActiveLimitUpItem(item));
+      spanIndices.push(index);
+      for (const item of membersOf(index, record.name)) {
+        if (isActiveLimitUpItem(item) && !memberBase.has(item.thscode)) {
+          memberBase.set(item.thscode, item);
+        }
+      }
+    });
+
+    // 入池日 = 成员在存续期内的最早有效涨停日（不限涨停原因），把成组前涨停一并回填显示
+    const joinedByCode = new Map<string, string>();
+    for (const index of spanIndices) {
+      const date = days[index].date;
+      const activeMap = activeLimitUpByDay[index];
+      for (const code of memberBase.keys()) {
+        if (joinedByCode.has(code)) continue;
+        if (activeMap.has(code)) joinedByCode.set(code, date);
+      }
+    }
+    memberJoinedByBoard.set(record.boardKey, joinedByCode);
+    for (const [code, item] of memberBase) {
+      const stockKey = `${record.boardKey}|${code}`;
+      if (boardStocksSeen.has(stockKey)) continue;
+      boardStocksSeen.add(stockKey);
+      boardStocks.push({
+        boardKey: record.boardKey,
+        thscode: code,
+        name: item.name,
+        ticker: item.ticker || code.split(".")[0],
+        joinedDate: joinedByCode.get(code) ?? record.startDate,
+      });
+    }
+
+    const stats: BoardDailyStat[] = [];
+    let prevCodes: Set<string> | null = null;
+    for (const index of spanIndices) {
+      const day = days[index];
+      const activeMap = activeLimitUpByDay[index];
+      const active: LimitUpPoolItem[] = [];
+      for (const [code, joinedDate] of joinedByCode) {
+        if (day.date < joinedDate) continue;
+        const item = activeMap.get(code);
+        if (item) active.push(item);
+      }
       const codes = new Set(active.map((item) => item.thscode));
       // 炸板池条目无涨停原因字段，无法按分词归属（数据源限制，恒 0）
       const brokeCount = 0;
@@ -579,18 +697,6 @@ export function buildConceptFusion(input: {
         if (cnt === 1) firstBoardCount += 1;
         else continuedCount += 1;
         maxBoard = Math.max(maxBoard, cnt);
-
-        const stockKey = `${record.boardKey}|${item.thscode}`;
-        if (!boardStocksSeen.has(stockKey)) {
-          boardStocksSeen.add(stockKey);
-          boardStocks.push({
-            boardKey: record.boardKey,
-            thscode: item.thscode,
-            name: item.name,
-            ticker: item.ticker || item.thscode.split(".")[0],
-            joinedDate: day.date,
-          });
-        }
       }
       const limitUpCount = active.length;
       const aliveCount = prevCodes
@@ -612,27 +718,25 @@ export function buildConceptFusion(input: {
         brokeCount,
         sealRate,
       };
-      const prev = stats[stats.length - 1];
-      const stage = computeBoardStage(stat, prev, state);
-      if (stage) {
-        stat.stage = stage;
-        stagesByDate[day.date] = stage;
-      }
       stats.push(stat);
       prevCodes = codes;
-    });
+    }
     statsByBoard.set(record.boardKey, stats);
-    boardStages[record.boardKey] = stagesByDate;
   }
 
-  // 4 板块成员写入 limitUpByDay（同一只股票可归属多个板块；boardKey 写入 limit_up_reason）
+  // 4 板块成员写入 limitUpByDay（成员已入池当日的有效涨停，不限涨停原因；同一只股票可归属多个板块）
   const limitUpByDay: Record<string, LimitUpPoolItem[]> = {};
   days.forEach((day, index) => {
     const items: LimitUpPoolItem[] = [];
+    const activeMap = activeLimitUpByDay[index];
     for (const record of windowInstances) {
       if (!inSpan(record, day.date)) continue;
-      for (const item of membersOf(index, record.name)) {
-        items.push({ ...item, limit_up_reason: record.boardKey });
+      const joinedByCode = memberJoinedByBoard.get(record.boardKey);
+      if (!joinedByCode) continue;
+      for (const [code, joinedDate] of joinedByCode) {
+        if (day.date < joinedDate) continue;
+        const item = activeMap.get(code);
+        if (item) items.push({ ...item, limit_up_reason: record.boardKey });
       }
     }
     limitUpByDay[day.date] = items;
@@ -654,7 +758,6 @@ export function buildConceptFusion(input: {
       latestMaxBoard: latest?.maxBoard ?? 0,
       latestAliveCount: latest?.aliveCount ?? 0,
       latestSealRate: latest?.sealRate ?? 1,
-      latestStage: latest?.stage,
       peakCount,
     };
   });
@@ -678,7 +781,6 @@ export function buildConceptFusion(input: {
     themeBoards,
     boardOrder,
     boardMeta,
-    boardStages,
     boardRegistry,
     boardStocks,
     ledgerByDay,

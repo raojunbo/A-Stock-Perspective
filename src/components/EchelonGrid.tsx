@@ -4,12 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CLEARED_RECOGNITION_MARK,
   RECOGNITION_VALUES,
+  THEME_STAGES,
   normalizeRecognition,
   type BoardMetaSummary,
   type EchelonGridData,
   type CellDisplay,
   type GridRow,
   type Recognition,
+  type ThemeStageLabel,
 } from "@/lib/types";
 import { cellColorClass, type CellColorClass } from "@/lib/echelon";
 import {
@@ -21,7 +23,7 @@ import {
 } from "@/lib/board-merge";
 import { LIMIT_UP_STYLE_DESCRIPTIONS } from "@/lib/limit-up-style";
 import { buildPowerChart } from "@/lib/power-chart";
-import type { ThemeLifecycle, ThemeStageLabel } from "@/lib/theme-lifecycle";
+import type { ThemeLifecycle } from "@/lib/theme-lifecycle";
 import { PowerChart } from "@/components/PowerChart";
 import { formatBoardLabel } from "@/lib/board-label";
 import { createClient } from "@/lib/supabase/client";
@@ -54,6 +56,25 @@ const RECOGNITION_TAG_CLASS: Record<Recognition, string> = {
 const RECOGNITION_STORAGE_KEY = "echelon-recognition-v1";
 const FAVORITES_STORAGE_KEY = "echelon-board-favorites-v1";
 const STOCK_ORDER_STORAGE_KEY = "echelon-stock-order-v1";
+const STAGE_STORAGE_KEY = "echelon-board-stages-v1";
+/** 远端周期阶段写入失败标记（表未建/网络异常时置位，下次加载用本地镜像兜底恢复） */
+const STAGE_SYNC_FAILED_KEY = "echelon-board-stages-sync-failed-v1";
+
+function markStageSyncFailed() {
+  try {
+    window.localStorage.setItem(STAGE_SYNC_FAILED_KEY, "1");
+  } catch {
+    // 隐私模式等无法写入时忽略
+  }
+}
+
+function clearStageSyncFailed() {
+  try {
+    window.localStorage.removeItem(STAGE_SYNC_FAILED_KEY);
+  } catch {
+    // 隐私模式等无法写入时忽略
+  }
+}
 /** 长按多久后股票行「浮动」，进入可拖动状态 */
 const STOCK_LONG_PRESS_MS = 320;
 /** 长按期间允许的手指/指针抖动幅度，超过则视为点击或滚动 */
@@ -119,14 +140,60 @@ function LabelResizeHandle({
   );
 }
 
-const STAGE_CLASS: Record<ThemeStageLabel, string> = {
-  "启动": "bg-sky-500/15 text-sky-700 dark:text-sky-300",
-  "发酵": "bg-amber-500/15 text-amber-800 dark:text-amber-300",
-  "加速": "bg-red-500/15 text-red-700 dark:text-red-300",
-  "高位分歧1": "bg-violet-500/15 text-violet-700 dark:text-violet-300",
-  "高位分歧2": "bg-violet-500/20 text-violet-700 dark:text-violet-300",
-  "高位分歧3": "bg-violet-500/25 text-violet-700 dark:text-violet-300",
+/** 左侧现阶段徽标 / 通用淡底胶囊 */
+const STAGE_BADGE_CLASS: Record<ThemeStageLabel, string> = {
+  冰点: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300",
+  启动: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+  发酵: "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+  高潮: "bg-red-500/15 text-red-700 dark:text-red-300",
+  分歧: "bg-violet-500/15 text-violet-700 dark:text-violet-300",
+  退潮: "bg-slate-500/15 text-slate-600 dark:text-slate-300",
 };
+
+/** 右侧日期区阶段格：整格背景 + 文字（浅色实底 100~200，深色 500 半透底） */
+const STAGE_CELL_CLASS: Record<ThemeStageLabel, string> = {
+  冰点: "bg-cyan-100 text-cyan-800 dark:bg-cyan-500/20 dark:text-cyan-200",
+  启动: "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/25 dark:text-emerald-200",
+  发酵: "bg-amber-100 text-amber-900 dark:bg-amber-500/25 dark:text-amber-200",
+  高潮: "bg-red-200 text-red-900 dark:bg-red-500/35 dark:text-red-100",
+  分歧: "bg-violet-100 text-violet-800 dark:bg-violet-500/25 dark:text-violet-200",
+  退潮: "bg-slate-200 text-slate-700 dark:bg-slate-500/25 dark:text-slate-200",
+};
+
+/** 阶段菜单色点：实色圆点 */
+const STAGE_DOT_CLASS: Record<ThemeStageLabel, string> = {
+  冰点: "bg-cyan-500",
+  启动: "bg-emerald-500",
+  发酵: "bg-amber-500",
+  高潮: "bg-red-500",
+  分歧: "bg-violet-500",
+  退潮: "bg-slate-400",
+};
+
+/** 现阶段徽标 tooltip：填写日期与生命周期结束信息 */
+function stageTooltip(
+  stage: ThemeStageLabel,
+  date: string,
+  lc: ThemeLifecycle | undefined
+): string {
+  const parts = [`现阶段：${stage}`, `${date} 填写`];
+  if (lc?.leaderAtEnd) {
+    parts.push(
+      `已结束：高标 ${lc.leaderAtEnd.name} 峰值 ${lc.leaderAtEnd.peakPrice.toFixed(2)} → ${lc.leaderAtEnd.lastPrice.toFixed(2)}`
+    );
+  } else if (lc?.status === "ended") {
+    parts.push("已结束");
+  }
+  return parts.join(" · ");
+}
+
+/** 校验手填阶段值（库/本地存储读回时过滤脏数据） */
+function normalizeStage(value: unknown): ThemeStageLabel | undefined {
+  return typeof value === "string" &&
+    (THEME_STAGES as readonly string[]).includes(value)
+    ? (value as ThemeStageLabel)
+    : undefined;
+}
 
 function formatDateHeader(iso: string): { dateLabel: string; weekday: string } {
   const [y, m, d] = iso.split("-").map(Number);
@@ -220,8 +287,6 @@ function isFollowedBoard(
 type Props = {
   data: EchelonGridData;
   themeLifecycles?: ThemeLifecycle[];
-  /** reason -> date -> 周期阶段（由盘后融合作业生成） */
-  themeStages?: Map<string, Map<string, ThemeStageLabel>>;
   /** 过滤维度：全部 / 有辨识度标记 */
   filter?: "all" | "recognition";
   /** 融合产物：板块汇总（今日涨停家数 / 指标 tooltip） */
@@ -240,12 +305,13 @@ type Props = {
   initialFavorites?: string[];
   /** 当前用户板块内股票自定义顺序（boardKey -> thscode 数组）；无用户时降级为本地 localStorage */
   initialStockOrder?: Record<string, string[]>;
+  /** 当前用户手填的板块周期阶段（boardKey -> 交易日 -> 阶段）；无用户时降级为本地 localStorage */
+  initialStages?: Record<string, Record<string, ThemeStageLabel>>;
 };
 
 export function EchelonGrid({
   data,
   themeLifecycles = [],
-  themeStages,
   filter = "all",
   boardMeta,
   showPower = false,
@@ -255,6 +321,7 @@ export function EchelonGrid({
   merges,
   initialFavorites,
   initialStockOrder,
+  initialStages,
 }: Props) {
   const { days, rows } = data;
   const [stockOrder, setStockOrder] = useState<Record<string, string[]>>(() => ({
@@ -335,6 +402,60 @@ export function EchelonGrid({
   const canPersistRemote = Boolean(
     marksUserId && isSupabaseConfigured()
   );
+
+  // 板块周期阶段（用户点击日期格手填）：登录写库，未登录降级 localStorage；
+  // 所有用户都写本地镜像，登录用户远端写入失败过（表未建/断网）时刷新后用镜像兜底恢复
+  const [stages, setStages] = useState<
+    Record<string, Record<string, ThemeStageLabel>>
+  >(() => {
+    const init: Record<string, Record<string, ThemeStageLabel>> = {};
+    for (const [boardKey, byDate] of Object.entries(initialStages ?? {})) {
+      init[boardKey] = { ...byDate };
+    }
+    return init;
+  });
+  const stagesLoaded = useRef(false);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(STAGE_STORAGE_KEY);
+      const syncFailed =
+        window.localStorage.getItem(STAGE_SYNC_FAILED_KEY) === "1";
+      if (raw && (!canPersistRemote || syncFailed)) {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          const restored: Record<string, Record<string, ThemeStageLabel>> = {};
+          for (const [boardKey, value] of Object.entries(
+            parsed as Record<string, unknown>
+          )) {
+            if (!value || typeof value !== "object") continue;
+            const byDate: Record<string, ThemeStageLabel> = {};
+            for (const [date, stage] of Object.entries(
+              value as Record<string, unknown>
+            )) {
+              const valid = normalizeStage(stage);
+              if (valid) byDate[date] = valid;
+            }
+            if (Object.keys(byDate).length > 0) restored[boardKey] = byDate;
+          }
+          // 库内数据优先，镜像只补库里没有的板块
+          setStages((prev) => ({ ...restored, ...prev }));
+        }
+      }
+    } catch {
+      // 本地阶段记录损坏时忽略
+    }
+    stagesLoaded.current = true;
+  }, [canPersistRemote]);
+
+  useEffect(() => {
+    if (!stagesLoaded.current) return;
+    try {
+      window.localStorage.setItem(STAGE_STORAGE_KEY, JSON.stringify(stages));
+    } catch {
+      // 隐私模式等无法写入时忽略
+    }
+  }, [stages]);
 
   useEffect(() => {
     if (canPersistRemote) {
@@ -486,9 +607,21 @@ export function EchelonGrid({
     });
   }, [groups, followedSet, mergeByGroupKey, boardMeta, lifecycleMap]);
 
-  /** 分组在某日期的周期阶段 */
+  /** 分组在某日期的用户手填周期阶段 */
   const stageForGroup = (groupKey: string, date: string) =>
-    themeStages?.get(groupKey)?.get(date);
+    stages[groupKey]?.[date];
+
+  /** 分组现阶段：取已填写日期中最新交易日的阶段 */
+  const latestStageForGroup = (
+    groupKey: string
+  ): { stage: ThemeStageLabel; date: string } | undefined => {
+    const byDate = stages[groupKey];
+    if (!byDate) return undefined;
+    const dates = Object.keys(byDate);
+    if (dates.length === 0) return undefined;
+    const date = dates.sort((a, b) => b.localeCompare(a))[0];
+    return { stage: byDate[date], date };
+  };
 
   /** 板块日期展示：与最新交易日同年时省略年份（完整日期放 tooltip） */
   const latestYear = (days[days.length - 1]?.date ?? "").slice(0, 4);
@@ -592,6 +725,98 @@ export function EchelonGrid({
         "[marks] 标记写入异常：",
         error instanceof Error ? error.message : error
       );
+    }
+  };
+
+  // 板块周期手填菜单（点击右侧日期列的阶段格触发）
+  const [stageMenu, setStageMenu] = useState<{
+    boardKey: string;
+    date: string;
+    label: string;
+    left: number;
+    top: number;
+  } | null>(null);
+
+  const openStageMenu = useCallback(
+    (boardKey: string, date: string, el: HTMLElement, label: string) => {
+      const rect = el.getBoundingClientRect();
+      const MENU_WIDTH = 148;
+      const MENU_HEIGHT = 300;
+      const left = Math.max(
+        8,
+        Math.min(rect.left, window.innerWidth - MENU_WIDTH - 8)
+      );
+      const top =
+        rect.bottom + MENU_HEIGHT > window.innerHeight
+          ? Math.max(8, rect.top - MENU_HEIGHT)
+          : rect.bottom + 4;
+      setStageMenu({ boardKey, date, label, left, top });
+    },
+    []
+  );
+
+  const pickStage = (
+    boardKey: string,
+    date: string,
+    value: ThemeStageLabel | null
+  ) => {
+    setStages((prev) => {
+      const next = { ...prev };
+      const byDate = { ...(next[boardKey] ?? {}) };
+      if (value) byDate[date] = value;
+      else delete byDate[date];
+      if (Object.keys(byDate).length > 0) next[boardKey] = byDate;
+      else delete next[boardKey];
+      return next;
+    });
+    setStageMenu(null);
+
+    if (!canPersistRemote || !marksUserId) return;
+    try {
+      const supabase = createClient();
+      if (value) {
+        void supabase
+          .from("board_user_cycle_stages")
+          .upsert(
+            {
+              user_id: marksUserId,
+              board_key: boardKey,
+              trade_date: date,
+              stage: value,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "user_id,board_key,trade_date" }
+          )
+          .then(({ error }) => {
+            if (error) {
+              console.warn("[stage] 保存板块周期失败：", error.message);
+              markStageSyncFailed();
+            } else {
+              clearStageSyncFailed();
+            }
+          });
+      } else {
+        void supabase
+          .from("board_user_cycle_stages")
+          .delete()
+          .eq("user_id", marksUserId)
+          .eq("board_key", boardKey)
+          .eq("trade_date", date)
+          .then(({ error }) => {
+            if (error) {
+              console.warn("[stage] 清除板块周期失败：", error.message);
+              markStageSyncFailed();
+            } else {
+              clearStageSyncFailed();
+            }
+          });
+      }
+    } catch (error) {
+      console.warn(
+        "[stage] 板块周期写入异常：",
+        error instanceof Error ? error.message : error
+      );
+      markStageSyncFailed();
     }
   };
 
@@ -1156,6 +1381,7 @@ export function EchelonGrid({
               ? mergeByGroupKey.get(mergeGroupKeyOf(group.key))
               : undefined;
             const followed = isFollowedBoard(group.key, followedSet, mergeByGroupKey);
+            const currentStage = latestStageForGroup(group.key);
             return (
               <section key={group.key} className="border-b border-line/80">
                 <div
@@ -1189,7 +1415,14 @@ export function EchelonGrid({
                         {boardName}
                       </span>
                       <span className="flex shrink-0 items-center gap-1">
-                        {lc?.status === "ended" ? (
+                        {currentStage ? (
+                          <span
+                            className={`shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[11px] font-medium leading-none ${STAGE_BADGE_CLASS[currentStage.stage]}`}
+                            title={stageTooltip(currentStage.stage, currentStage.date, lc)}
+                          >
+                            {currentStage.stage}
+                          </span>
+                        ) : lc?.status === "ended" ? (
                           <span
                             className="shrink-0 whitespace-nowrap rounded bg-line px-1 py-0.5 text-[11px] text-inkMuted"
                             title={
@@ -1370,23 +1603,50 @@ export function EchelonGrid({
                   <div className="flex bg-surface/20">
                     {days.map((day) => {
                       const stage = stageForGroup(group.key, day.date);
+                      const stageLabel =
+                        metaForGroup(group.key)?.name ?? group.key;
                       return (
                         <div
                           key={day.date}
                           className="shrink-0 border-r border-line/30"
                           style={{ width: COL_WIDTH, flex: "0 0 auto" }}
                         >
-                          <div className="flex h-12 items-center justify-center px-1 text-[11px] text-inkDim">
+                          <button
+                            type="button"
+                            // 阻止冒泡到滚动区的拖拽逻辑（pointerdown 会触发 setDragging 并可能让 Safari 误判为拖动而吞掉 click）
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              openStageMenu(
+                                group.key,
+                                day.date,
+                                event.currentTarget,
+                                stageLabel
+                              );
+                            }}
+                            title={
+                              stage
+                                ? `板块周期：${stage}（${day.date}），点击修改`
+                                : `点击填写 ${day.date} 板块周期`
+                            }
+                            className={`group flex h-12 w-full items-center justify-center px-1 text-[11px] transition-colors ${
+                              stage
+                                ? `${STAGE_CELL_CLASS[stage]} hover:brightness-95 dark:hover:brightness-110`
+                                : "text-inkDim hover:bg-line/40"
+                            }`}
+                          >
                             {stage ? (
-                              <span
-                                className={`whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-medium ${STAGE_CLASS[stage]}`}
-                              >
+                              <span className="whitespace-nowrap text-xs font-semibold tracking-wide">
                                 {stage}
                               </span>
                             ) : isCollapsed ? (
                               "…"
-                            ) : null}
-                          </div>
+                            ) : (
+                              <span className="text-[13px] text-inkDim/0 transition-colors group-hover:text-inkDim/70">
+                                ＋
+                              </span>
+                            )}
+                          </button>
                         </div>
                       );
                     })}
@@ -1471,6 +1731,66 @@ export function EchelonGrid({
                 className="mt-0.5 flex w-full items-center rounded px-2 py-1.5 text-left text-[13px] text-inkMuted hover:bg-line/60 hover:text-ink"
               >
                 取消标签
+              </button>
+            ) : null}
+          </div>
+        </>
+      ) : null}
+
+      {stageMenu ? (
+        <>
+          <div
+            className="fixed inset-0 z-40"
+            onClick={() => setStageMenu(null)}
+            aria-hidden
+          />
+          <div
+            className="fixed z-50 w-[148px] overflow-hidden rounded-lg border border-line bg-surface p-1 shadow-xl"
+            style={{ left: stageMenu.left, top: stageMenu.top }}
+            role="menu"
+            aria-label="填写板块周期"
+          >
+            <div className="px-2 py-1 text-[11px] font-medium text-inkDim">
+              板块周期
+            </div>
+            <div className="truncate px-2 pb-1 text-[11px] text-inkDim/70">
+              {stageMenu.label} · {stageMenu.date}
+            </div>
+            {THEME_STAGES.map((option) => {
+              const active =
+                stages[stageMenu.boardKey]?.[stageMenu.date] === option;
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={active}
+                  onClick={() =>
+                    pickStage(stageMenu.boardKey, stageMenu.date, option)
+                  }
+                  className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[13px] ${
+                    active
+                      ? "bg-line/80 font-medium text-ink"
+                      : "text-inkMuted hover:bg-line/60 hover:text-ink"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-2 w-2 shrink-0 rounded-full ${STAGE_DOT_CLASS[option]}`}
+                    aria-hidden
+                  />
+                  {option}
+                </button>
+              );
+            })}
+            {stages[stageMenu.boardKey]?.[stageMenu.date] ? (
+              <button
+                type="button"
+                onClick={() =>
+                  pickStage(stageMenu.boardKey, stageMenu.date, null)
+                }
+                className="mt-0.5 flex w-full items-center rounded px-2 py-1.5 text-left text-[13px] text-inkMuted hover:bg-line/60 hover:text-ink"
+              >
+                清除
               </button>
             ) : null}
           </div>

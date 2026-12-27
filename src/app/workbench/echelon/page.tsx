@@ -47,7 +47,9 @@ export default async function EchelonPage({ searchParams }: Props) {
         initialCustomBoards={boardData.customBoards}
         initialCustomBoardStocks={boardData.customBoardStocks}
         initialFavorites={boardData.favoriteKeys}
+        initialMainlineBoardKey={boardData.mainlineBoardKey}
         initialStockOrder={boardData.stockOrder}
+        initialStages={boardData.cycleStages}
       />
     </section>
   );

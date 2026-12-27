@@ -558,3 +558,58 @@ create policy "board_user_stock_order_delete_own" on public.board_user_stock_ord
 
 grant select, insert, update, delete on public.board_user_stock_order to authenticated;
 grant all on public.board_user_stock_order to service_role;
+
+-- 用户级短线情绪周期主线板块指定：只影响本人顶部情绪周期锚点，按用户隔离
+-- 不建到 board_registry 的外键，与 board_user_favorites 保持一致；无记录 = 自动认定（生命周期最长）
+create table if not exists public.user_mainline_board (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  board_key text not null,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.user_mainline_board enable row level security;
+
+drop policy if exists "user_mainline_board_select_own" on public.user_mainline_board;
+create policy "user_mainline_board_select_own" on public.user_mainline_board
+  for select using (auth.uid() = user_id);
+drop policy if exists "user_mainline_board_insert_own" on public.user_mainline_board;
+create policy "user_mainline_board_insert_own" on public.user_mainline_board
+  for insert with check (auth.uid() = user_id);
+drop policy if exists "user_mainline_board_update_own" on public.user_mainline_board;
+create policy "user_mainline_board_update_own" on public.user_mainline_board
+  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists "user_mainline_board_delete_own" on public.user_mainline_board;
+create policy "user_mainline_board_delete_own" on public.user_mainline_board
+  for delete using (auth.uid() = user_id);
+
+grant select, insert, update, delete on public.user_mainline_board to authenticated;
+grant all on public.user_mainline_board to service_role;
+
+-- 用户手填板块周期阶段：每个用户每个板块每个交易日一条记录（按用户隔离）
+-- 不建到 board_registry 的外键（支持合并/自定义虚拟板块 key）；无记录 = 该日未填写
+create table if not exists public.board_user_cycle_stages (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  board_key text not null,
+  trade_date text not null,
+  stage text not null check (stage in ('启动', '发酵', '高潮', '分歧', '退潮', '冰点')),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, board_key, trade_date)
+);
+
+alter table public.board_user_cycle_stages enable row level security;
+
+drop policy if exists "board_user_cycle_stages_select_own" on public.board_user_cycle_stages;
+create policy "board_user_cycle_stages_select_own" on public.board_user_cycle_stages
+  for select using (auth.uid() = user_id);
+drop policy if exists "board_user_cycle_stages_insert_own" on public.board_user_cycle_stages;
+create policy "board_user_cycle_stages_insert_own" on public.board_user_cycle_stages
+  for insert with check (auth.uid() = user_id);
+drop policy if exists "board_user_cycle_stages_update_own" on public.board_user_cycle_stages;
+create policy "board_user_cycle_stages_update_own" on public.board_user_cycle_stages
+  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists "board_user_cycle_stages_delete_own" on public.board_user_cycle_stages;
+create policy "board_user_cycle_stages_delete_own" on public.board_user_cycle_stages
+  for delete using (auth.uid() = user_id);
+
+grant select, insert, update, delete on public.board_user_cycle_stages to authenticated;
+grant all on public.board_user_cycle_stages to service_role;

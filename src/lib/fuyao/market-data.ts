@@ -282,7 +282,6 @@ async function fuseAndSync(
     themeBoards: fusion.themeBoards,
     boardOrder: fusion.boardOrder,
     boardMeta: fusion.boardMeta,
-    boardStages: fusion.boardStages,
   };
 }
 

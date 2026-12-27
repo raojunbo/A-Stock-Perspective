@@ -1,4 +1,4 @@
-import type { LimitUpPoolItem, MarketSnapshot, ThemeStageLabel, TradingDay } from "./types";
+import type { LimitUpPoolItem, MarketSnapshot } from "./types";
 
 /** 阶段常量统一放在 types.ts，避免模块循环依赖 */
 export { THEME_STAGES } from "./types";
@@ -168,50 +168,6 @@ export function computeThemeLifecycles(snapshot: MarketSnapshot): ThemeLifecycle
   }
 
   return lifecycles.sort((a, b) => a.startDate.localeCompare(b.startDate));
-}
-
-/** 跟踪期内第 N 个交易日对应的阶段（超出后固定在最后阶段） */
-const STAGE_BY_TRACKING_INDEX: ThemeStageLabel[] = [
-  "启动",
-  "发酵",
-  "发酵",
-  "加速",
-  "加速",
-  "高位分歧1",
-  "高位分歧2",
-  "高位分歧3",
-];
-
-/** 为每个板块生成「日期 → 周期阶段」映射（reason -> date -> stage） */
-export function buildThemeStageMap(
-  lifecycles: ThemeLifecycle[],
-  days: TradingDay[]
-): Map<string, Map<string, ThemeStageLabel>> {
-  const result = new Map<string, Map<string, ThemeStageLabel>>();
-  if (days.length === 0) return result;
-  const timelineEnd = days[days.length - 1].date;
-
-  for (const lc of lifecycles) {
-    const trackEnd = lc.endDate ?? timelineEnd;
-    let index = 0;
-    let byDate = result.get(lc.reason);
-    for (const day of days) {
-      if (day.date < lc.startDate || day.date > trackEnd) continue;
-      if (!byDate) {
-        byDate = new Map();
-        result.set(lc.reason, byDate);
-      }
-      byDate.set(
-        day.date,
-        STAGE_BY_TRACKING_INDEX[
-          Math.min(index, STAGE_BY_TRACKING_INDEX.length - 1)
-        ]
-      );
-      index += 1;
-    }
-  }
-
-  return result;
 }
 
 export function isThemeTrackedOnDate(

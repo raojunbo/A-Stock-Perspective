@@ -48,10 +48,10 @@ export const DEFAULT_BOARD_ALIAS = "项目 1";
 const DISGUISED_STAGE: Record<ThemeStageLabel, string> = {
   启动: "起步",
   发酵: "推进",
-  加速: "冲刺",
-  高位分歧1: "调整 1",
-  高位分歧2: "调整 2",
-  高位分歧3: "调整 3",
+  高潮: "冲刺",
+  分歧: "调整",
+  退潮: "回落",
+  冰点: "暂停",
 };
 export function disguiseStage(stage?: ThemeStageLabel): string | null {
   return stage ? DISGUISED_STAGE[stage] ?? null : null;

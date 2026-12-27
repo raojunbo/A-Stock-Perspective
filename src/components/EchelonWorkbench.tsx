@@ -6,7 +6,13 @@ import { EchelonGrid } from "@/components/EchelonGrid";
 import { BoardMergeDialog, type MergeCandidate } from "@/components/BoardMergeDialog";
 import { WatchLauncher } from "@/components/watch/WatchLauncher";
 import type { WatchOption } from "@/lib/watch/watch";
+import { SentimentCycleBar } from "@/components/SentimentCycleBar";
 import { buildEchelonGrid } from "@/lib/echelon";
+import {
+  buildSentimentCycle,
+  pickDefaultMainline,
+  resolveMainline,
+} from "@/lib/sentiment-cycle";
 import {
   DEFAULT_TIME_RANGE_ID,
   filterTradingDays,
@@ -36,14 +42,14 @@ import { buildSnapshotFromBoardData } from "@/lib/board-snapshot";
 import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import {
-  buildThemeStageMap,
   computeThemeLifecycles,
   filterActiveThemesForWindow,
   findThemeLifecycleOnDate,
   type ThemeLifecycle,
-  type ThemeStageLabel,
 } from "@/lib/theme-lifecycle";
 import type {
+  ThemeStageLabel,
+  BoardRecord,
   BoardRegistry,
   BoardStockRecord,
   MarketSnapshot,
@@ -68,8 +74,12 @@ type Props = {
   initialCustomBoardStocks?: CustomBoardStockRecord[];
   /** 当前用户特别关注的板块 key（登录用户来自库，未登录来自 localStorage） */
   initialFavorites?: string[];
+  /** 当前用户手动指定的短线情绪周期主线板块 key；null = 自动认定（未登录时来自 localStorage） */
+  initialMainlineBoardKey?: string | null;
   /** 当前用户板块内股票自定义顺序（登录用户来自库，未登录来自 localStorage） */
   initialStockOrder?: Record<string, string[]>;
+  /** 当前用户手填的板块周期阶段：boardKey -> 交易日 -> 阶段（登录用户来自库，未登录来自 localStorage） */
+  initialStages?: Record<string, Record<string, ThemeStageLabel>>;
 };
 
 type FilterMode = "all" | "recognition";
@@ -78,6 +88,9 @@ const FILTER_OPTIONS: { id: FilterMode; label: string }[] = [
   { id: "all", label: "全部" },
   { id: "recognition", label: "辨识度" },
 ];
+
+/** 未登录时手动指定主线板块的本地存储 key */
+const MAINLINE_STORAGE_KEY = "astp-mainline-board-v1";
 
 
 export function EchelonWorkbench({
@@ -93,7 +106,9 @@ export function EchelonWorkbench({
   initialCustomBoards,
   initialCustomBoardStocks,
   initialFavorites,
+  initialMainlineBoardKey,
   initialStockOrder,
+  initialStages,
 }: Props) {
   const [presetId, setPresetId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
   const [filter, setFilter] = useState<FilterMode>("all");
@@ -106,6 +121,11 @@ export function EchelonWorkbench({
   const [customBoardStocks, setCustomBoardStocks] = useState<
     CustomBoardStockRecord[]
   >(() => initialCustomBoardStocks ?? []);
+  /** 用户手动指定的短线情绪周期主线板块 key；null = 自动认定（生命周期最长） */
+  const [manualMainline, setManualMainline] = useState<string | null>(
+    () => initialMainlineBoardKey ?? null
+  );
+  const mainlineHydratedRef = useRef(false);
 
   useEffect(() => {
     setPresetId(loadTimeRangePreset());
@@ -231,6 +251,74 @@ export function EchelonWorkbench({
       // 隐私模式等无法写入时忽略
     }
   }, [customBoards, customBoardStocks, canPersistMerges]);
+
+  /** 手动指定主线：未登录（含开发跳过鉴权）时从/向 localStorage 同步 */
+  useEffect(() => {
+    if (canPersistMerges) {
+      mainlineHydratedRef.current = true;
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(MAINLINE_STORAGE_KEY);
+      if (raw) setManualMainline(raw);
+    } catch {
+      // 本地主线记录损坏时忽略
+    }
+    mainlineHydratedRef.current = true;
+  }, [canPersistMerges]);
+
+  useEffect(() => {
+    if (!mainlineHydratedRef.current || canPersistMerges) return;
+    try {
+      if (manualMainline) {
+        window.localStorage.setItem(MAINLINE_STORAGE_KEY, manualMainline);
+      } else {
+        window.localStorage.removeItem(MAINLINE_STORAGE_KEY);
+      }
+    } catch {
+      // 隐私模式等无法写入时忽略
+    }
+  }, [manualMainline, canPersistMerges]);
+
+  /** 切换手动指定主线（传 null 恢复自动认定）；登录用户落库 user_mainline_board */
+  const changeMainline = useCallback(
+    (boardKey: string | null) => {
+      setManualMainline(boardKey);
+      if (!canPersistMerges || !marksUserId) return;
+      try {
+        const supabase = createClient();
+        if (!boardKey) {
+          void supabase
+            .from("user_mainline_board")
+            .delete()
+            .eq("user_id", marksUserId)
+            .then(({ error }) => {
+              if (error) console.warn("[mainline] 清除主线指定失败：", error.message);
+            });
+        } else {
+          void supabase
+            .from("user_mainline_board")
+            .upsert(
+              {
+                user_id: marksUserId,
+                board_key: boardKey,
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: "user_id" }
+            )
+            .then(({ error }) => {
+              if (error) console.warn("[mainline] 保存主线指定失败：", error.message);
+            });
+        }
+      } catch (error) {
+        console.warn(
+          "[mainline] 主线指定写入异常：",
+          error instanceof Error ? error.message : error
+        );
+      }
+    },
+    [canPersistMerges, marksUserId]
+  );
 
   const deleteMerge = useCallback(
     (groupKey: string) => {
@@ -555,16 +643,6 @@ export function EchelonWorkbench({
   );
   const hasMerge = merged.merges.length > 0 || custom.customBoardKeys.length > 0;
 
-  const viewSnapshot = useMemo(() => {
-    if (!hasMerge) return snapshot;
-    const next = buildSnapshotFromBoardData({
-      registry: custom.registry,
-      boardStocks: custom.boardStocks,
-      stockPricesByDay: stockPricesByDay ?? {},
-    });
-    return next.days.length > 0 ? next : snapshot;
-  }, [hasMerge, custom, snapshot, stockPricesByDay]);
-
   const viewRegistry = hasMerge ? custom.registry : boardRegistry;
   const viewStocks = hasMerge ? custom.boardStocks : boardStocks;
   const hasTempMerge = merged.merges.length > 0;
@@ -580,6 +658,16 @@ export function EchelonWorkbench({
       hasTempMerge ? remapRecognition(autoMarks, merged.aliasByBoardKey) : autoMarks,
     [hasTempMerge, autoMarks, merged]
   );
+
+  const viewSnapshot = useMemo(() => {
+    if (!hasMerge) return snapshot;
+    const next = buildSnapshotFromBoardData({
+      registry: custom.registry,
+      boardStocks: custom.boardStocks,
+      stockPricesByDay: stockPricesByDay ?? {},
+    });
+    return next.days.length > 0 ? next : snapshot;
+  }, [hasMerge, custom, snapshot, stockPricesByDay]);
 
   const visibleDays = useMemo(
     () => filterTradingDays(viewSnapshot.days, presetId),
@@ -600,17 +688,6 @@ export function EchelonWorkbench({
     }
     return computeThemeLifecycles(viewSnapshot);
   }, [viewRegistry, viewSnapshot]);
-  /** 阶段优先用融合产物（数据驱动），缺失时回退按跟踪天数的映射 */
-  const themeStages = useMemo<Map<string, Map<string, ThemeStageLabel>>>(() => {
-    if (viewSnapshot.boardStages) {
-      const result = new Map<string, Map<string, ThemeStageLabel>>();
-      for (const [board, byDate] of Object.entries(viewSnapshot.boardStages)) {
-        result.set(board, new Map(Object.entries(byDate)));
-      }
-      return result;
-    }
-    return buildThemeStageMap(lifecycles, viewSnapshot.days);
-  }, [viewSnapshot.boardStages, lifecycles, viewSnapshot.days]);
 
   const fullGrid = useMemo(
     () =>
@@ -677,7 +754,6 @@ export function EchelonWorkbench({
               maxBoard: meta.latestMaxBoard,
               aliveCount: meta.latestAliveCount,
               sealRate: meta.latestSealRate,
-              stage: meta.latestStage,
             }
           : null,
         initialPrice: price && price.closePrice > 0 ? price.closePrice : null,
@@ -732,8 +808,71 @@ export function EchelonWorkbench({
       }));
   }, [snapshot.boardMeta, boardRegistry, boardLabels, groupKeyByBoard]);
 
+  /** 短线情绪周期：主线板块（手动指定优先，否则默认跟踪中启动日最早 = 生命周期最长） */
+  const latestSnapshotDate = snapshot.days[snapshot.days.length - 1]?.date ?? "";
+  const defaultMainlineKey = useMemo(
+    () => pickDefaultMainline(boardRegistry ?? {}, latestSnapshotDate),
+    [boardRegistry, latestSnapshotDate]
+  );
+  const mainline = useMemo(
+    () => resolveMainline(boardRegistry ?? {}, manualMainline, latestSnapshotDate),
+    [boardRegistry, manualMainline, latestSnapshotDate]
+  );
+  const mainlineSeries = useMemo(
+    () =>
+      buildSentimentCycle({
+        days: snapshot.days.map((day) => day.date),
+        boardKey: mainline.boardKey,
+        registry: boardRegistry ?? {},
+        limitUpByDay: snapshot.limitUpByDay,
+      }),
+    [snapshot.days, snapshot.limitUpByDay, mainline.boardKey, boardRegistry]
+  );
+  const mainlineLabel = mainline.boardKey
+    ? boardLabels[mainline.boardKey] ??
+      boardRegistry?.[mainline.boardKey]?.name ??
+      mainline.boardKey
+    : "无（空窗期）";
+  const defaultMainlineLabel = defaultMainlineKey
+    ? boardLabels[defaultMainlineKey] ??
+      boardRegistry?.[defaultMainlineKey]?.name ??
+      defaultMainlineKey
+    : "无跟踪中板块";
+  const mainlineOptions = useMemo(() => {
+    const groupedOf = (record: BoardRecord) =>
+      record.groupedDates[0] ?? record.startDate;
+    return Object.values(boardRegistry ?? {})
+      .sort((a, b) => {
+        const groupedA = groupedOf(a);
+        const groupedB = groupedOf(b);
+        return groupedA === groupedB
+          ? a.name.localeCompare(b.name, "zh-Hans-CN")
+          : groupedB.localeCompare(groupedA);
+      })
+      .map((record) => ({
+        boardKey: record.boardKey,
+        label: `${boardLabels[record.boardKey] ?? record.name}${
+          record.endDate ? "（已结束）" : ""
+        }`,
+      }));
+  }, [boardRegistry, boardLabels]);
+  const visibleDates = useMemo(
+    () => visibleDays.map((day) => day.date),
+    [visibleDays]
+  );
+
   return (
     <div className="flex min-w-0 flex-col gap-2">
+      <SentimentCycleBar
+        series={mainlineSeries}
+        visibleDates={visibleDates}
+        mainlineLabel={mainlineLabel}
+        mainlineIsManual={mainline.isManual}
+        defaultLabel={defaultMainlineLabel}
+        options={mainlineOptions}
+        manualKey={mainline.isManual ? mainline.boardKey : null}
+        onChangeMainline={changeMainline}
+      />
       {theme ? (
         <div className="flex flex-col gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-[13px] sm:flex-row sm:items-center sm:justify-between">
           <p className="text-inkMuted">
@@ -856,7 +995,6 @@ export function EchelonWorkbench({
           }
           data={gridData}
           themeLifecycles={lifecycles}
-          themeStages={themeStages}
           boardMeta={viewSnapshot.boardMeta}
           filter={filter}
           showPower={showPower}
@@ -866,6 +1004,7 @@ export function EchelonWorkbench({
           merges={displayGroups}
           initialFavorites={initialFavorites}
           initialStockOrder={initialStockOrder}
+          initialStages={initialStages}
         />
       )}
 

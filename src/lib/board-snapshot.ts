@@ -1,6 +1,5 @@
 import { maxPresetTradingDayCount } from "@/lib/date-range";
 import {
-  computeBoardStage,
   sortBoardMetaEntries,
   type BoardDailyStat,
 } from "@/lib/fuyao/concept-fusion";
@@ -14,14 +13,13 @@ import type {
   MarketSnapshot,
   StockDailyPrice,
   ThemeBoardMap,
-  ThemeStageLabel,
   TradingDay,
 } from "@/lib/types";
 
 /**
  * 页面渲染快照（纯函数，不读库、不写库、不落盘）：
  * 定时任务只把「板块实例 / 跟踪成员 / 每日行情」写进 Supabase；
- * 连板数、涨停形态、板块日度统计与周期阶段在页面请求时由这三张表现算，
+ * 连板数、涨停形态、板块日度统计在页面请求时由这三张表现算，
  * 不产出 fusion.json 之类的中间产物。
  */
 
@@ -144,18 +142,12 @@ export function buildSnapshotFromBoardData(input: BoardSnapshotInput): MarketSna
       record.startDate <= windowEnd && (!record.endDate || record.endDate >= windowStart)
   );
 
-  // 3 板块日度统计 + 周期阶段 + 涨停条目
+  // 3 板块日度统计 + 涨停条目
   const statsByBoard = new Map<string, BoardDailyStat[]>();
-  const boardStages: Record<string, Record<string, ThemeStageLabel>> = {};
 
   for (const record of records) {
     const members = stocksByBoard.get(record.boardKey) ?? [];
     const stats: BoardDailyStat[] = [];
-    const stagesByDate: Record<string, ThemeStageLabel> = {};
-    const state = {
-      divergenceStreak: 0,
-      prevStage: undefined as ThemeStageLabel | undefined,
-    };
     let prevCodes: Set<string> | null = null;
 
     for (const date of windowDates) {
@@ -219,21 +211,15 @@ export function buildSnapshotFromBoardData(input: BoardSnapshotInput): MarketSna
         maxBoard,
         ladder,
         aliveCount,
-        // 无炸板池数据，封板率恒为 1（分歧仅由家数/最高板驱动）
+        // 无炸板池数据，封板率恒为 1
         brokeCount: 0,
         sealRate: 1,
       };
-      const stage = computeBoardStage(stat, stats[stats.length - 1], state);
-      if (stage) {
-        stat.stage = stage;
-        stagesByDate[date] = stage;
-      }
       stats.push(stat);
       prevCodes = codes;
     }
 
     statsByBoard.set(record.boardKey, stats);
-    boardStages[record.boardKey] = stagesByDate;
   }
 
   // 4 板块汇总与排序（与盘后作业同口径：按活跃度分档，规则见 sortBoardMetaEntries）
@@ -252,7 +238,6 @@ export function buildSnapshotFromBoardData(input: BoardSnapshotInput): MarketSna
       latestMaxBoard: latest?.maxBoard ?? 0,
       latestAliveCount: latest?.aliveCount ?? 0,
       latestSealRate: latest?.sealRate ?? 1,
-      latestStage: latest?.stage,
       peakCount,
     };
   });
@@ -275,6 +260,5 @@ export function buildSnapshotFromBoardData(input: BoardSnapshotInput): MarketSna
     themeBoards,
     boardOrder,
     boardMeta,
-    boardStages,
   };
 }

@@ -16,12 +16,14 @@ import {
 import { parseLimitUpBoardStyle } from "@/lib/limit-up-style";
 import {
   CLEARED_RECOGNITION_MARK,
+  THEME_STAGES,
   normalizeRecognition,
   type BoardRecord,
   type BoardRegistry,
   type BoardStockRecord,
   type Recognition,
   type StockDailyPrice,
+  type ThemeStageLabel,
 } from "@/lib/types";
 
 /**
@@ -49,8 +51,12 @@ export type BoardPageData = {
   customBoardStocks: CustomBoardStockRecord[];
   /** 当前用户特别关注的板块 key（用于列表置顶；未登录时为空，页面改用 localStorage） */
   favoriteKeys: string[];
+  /** 当前用户手动指定的短线情绪周期主线板块 key；null = 未指定（自动认定） */
+  mainlineBoardKey: string | null;
   /** 当前用户板块内股票自定义顺序：board_key -> 按 sort_index 升序的 thscode（未登录时为空，页面改用 localStorage） */
   stockOrder: Record<string, string[]>;
+  /** 当前用户手填的板块周期阶段：board_key -> 交易日 -> 阶段（未登录时为空，页面改用 localStorage） */
+  cycleStages: Record<string, Record<string, ThemeStageLabel>>;
 };
 
 const EMPTY: BoardPageData = {
@@ -64,7 +70,9 @@ const EMPTY: BoardPageData = {
   customBoards: [],
   customBoardStocks: [],
   favoriteKeys: [],
+  mainlineBoardKey: null,
   stockOrder: {},
+  cycleStages: {},
 };
 
 type BoardRegistryRow = {
@@ -110,6 +118,12 @@ type MarkRow = {
   board_key: string;
   thscode: string;
   mark: string;
+};
+
+type CycleStageRow = {
+  board_key: string;
+  trade_date: string;
+  stage: string;
 };
 
 type MergeRow = {
@@ -379,6 +393,27 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
         ).then((rows) => rows.map((row) => row.board_key))
       : []
   );
+  const userMainlinePromise: Promise<string | null> = userIdPromise.then(
+    async (userId) => {
+      if (!userId) return null;
+      try {
+        const { data, error } = await supabase
+          .from("user_mainline_board")
+          .select("board_key")
+          .eq("user_id", userId)
+          .limit(1);
+        if (error) throw error;
+        const row = (data ?? [])[0] as { board_key?: string } | undefined;
+        return row?.board_key ?? null;
+      } catch (error) {
+        console.warn(
+          "[boards/queries] 查询 user_mainline_board 失败：",
+          error instanceof Error ? error.message : error
+        );
+        return null;
+      }
+    }
+  );
   const userStockOrderPromise: Promise<StockOrderRow[]> = userIdPromise.then((userId) =>
     userId
       ? safeQuery<StockOrderRow>("board_user_stock_order", (from, to, withCount) =>
@@ -400,6 +435,30 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
             }))
         )
       : []
+  );
+  const userCycleStagesPromise: Promise<CycleStageRow[]> = userIdPromise.then(
+    (userId) =>
+      userId
+        ? safeQuery<CycleStageRow>(
+            "board_user_cycle_stages",
+            (from, to, withCount) =>
+              supabase
+                .from("board_user_cycle_stages")
+                .select(
+                  "board_key, trade_date, stage",
+                  withCount ? { count: "exact" } : undefined
+                )
+                .eq("user_id", userId)
+                .order("board_key", { ascending: true })
+                .order("trade_date", { ascending: true })
+                .range(from, to)
+                .then((res) => ({
+                  data: res.data as CycleStageRow[] | null,
+                  error: res.error,
+                  count: res.count,
+                }))
+          )
+        : []
   );
   const customBoardsPromise: Promise<UserCustomBoardRow[]> = userIdPromise.then(
     (userId) =>
@@ -487,7 +546,9 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     customBoardRows,
     customBoardStockRows,
     favoriteKeys,
+    mainlineBoardKey,
     stockOrderRows,
+    cycleStageRows,
     priceRows,
     userId,
   ] = await Promise.all([
@@ -499,7 +560,9 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     customBoardsPromise,
     customBoardStocksPromise,
     userFavoritesPromise,
+    userMainlinePromise,
     userStockOrderPromise,
+    userCycleStagesPromise,
     priceRowsPromise,
     userIdPromise,
   ]);
@@ -603,6 +666,15 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     else stockOrder[row.board_key] = [row.thscode];
   }
 
+  const validStages = new Set<string>(THEME_STAGES);
+  const cycleStages: Record<string, Record<string, ThemeStageLabel>> = {};
+  for (const row of cycleStageRows) {
+    if (!validStages.has(row.stage)) continue;
+    const byDate = cycleStages[row.board_key] ?? {};
+    byDate[row.trade_date] = row.stage as ThemeStageLabel;
+    cycleStages[row.board_key] = byDate;
+  }
+
   return {
     registry,
     boardStocks,
@@ -614,6 +686,8 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
     customBoards,
     customBoardStocks,
     favoriteKeys,
+    mainlineBoardKey,
     stockOrder,
+    cycleStages,
   };
 });
