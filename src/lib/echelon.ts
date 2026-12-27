@@ -187,6 +187,7 @@ function buildTrackedGrid(input: BuildInput): EchelonGridData {
   const rowsByBoard = new Map<string, GridRow[]>();
   const joinedByRow = new Map<string, string>();
   for (const [boardKey, stocks] of stocksByBoard) {
+    // 板块内默认顺序：最先涨停（入池）的排在最上面；同日按涨停时间早的在前，再按连板高度/封单
     const sorted = [...stocks].sort((a, b) => {
       if (a.joinedDate !== b.joinedDate) return a.joinedDate.localeCompare(b.joinedDate);
       const la = limitUpByDay[a.joinedDate]?.find(
@@ -195,7 +196,11 @@ function buildTrackedGrid(input: BuildInput): EchelonGridData {
       const lb = limitUpByDay[b.joinedDate]?.find(
         (item) => normalizeReason(item.limit_up_reason) === boardKey && item.thscode === b.thscode
       );
-      if (la && lb) return compareEchelonRank(la, lb);
+      if (la && lb) {
+        const timeDiff = parseTime(la.limit_up_time) - parseTime(lb.limit_up_time);
+        if (timeDiff !== 0) return timeDiff;
+        return compareEchelonRank(la, lb);
+      }
       if (la) return -1;
       if (lb) return 1;
       return a.name.localeCompare(b.name, "zh-Hans-CN");
@@ -226,11 +231,6 @@ function buildTrackedGrid(input: BuildInput): EchelonGridData {
 
   let brokeBoardYesterday = new Set<string>();
   let limitUpCodesYesterday = new Set<string>();
-  /** 每行最近一次涨停的信息（默认排序用：最新涨停在最上面，同日按涨停时间先后） */
-  const latestLimitUpByRow = new Map<
-    string,
-    { date: string; time: string; continueDayCnt: number }
-  >();
 
   for (const day of days) {
     const snapshot: DaySnapshot = {
@@ -265,11 +265,6 @@ function buildTrackedGrid(input: BuildInput): EchelonGridData {
           const cell = limitUpCellByCode.get(row.thscode);
           if (cell) {
             row.cells[day.date] = cell;
-            latestLimitUpByRow.set(row.id, {
-              date: day.date,
-              time: luItem.limit_up_time,
-              continueDayCnt: luItem.continue_day_cnt,
-            });
             continue;
           }
         }
@@ -306,30 +301,6 @@ function buildTrackedGrid(input: BuildInput): EchelonGridData {
     }
     brokeBoardYesterday = nextBroke;
     limitUpCodesYesterday = todayLimitUp;
-  }
-
-  // 板块内默认顺序：最近涨停的排在最上面；同日按涨停时间早的在前，再按连板高度、入池先后
-  // （用户手动拖拽保存过顺序时由前端 orderRowsByUser 覆盖）
-  for (const boardRows of rowsByBoard.values()) {
-    const fallbackOrder = new Map(boardRows.map((row, index) => [row.id, index]));
-    boardRows.sort((a, b) => {
-      const latestA = latestLimitUpByRow.get(a.id);
-      const latestB = latestLimitUpByRow.get(b.id);
-      if (latestA && latestB) {
-        if (latestA.date !== latestB.date) return latestB.date.localeCompare(latestA.date);
-        const timeDiff = parseTime(latestA.time) - parseTime(latestB.time);
-        if (timeDiff !== 0) return timeDiff;
-        if (latestA.continueDayCnt !== latestB.continueDayCnt) {
-          return latestB.continueDayCnt - latestA.continueDayCnt;
-        }
-      } else if (latestA || latestB) {
-        return latestA ? -1 : 1;
-      }
-      return (fallbackOrder.get(a.id) ?? 0) - (fallbackOrder.get(b.id) ?? 0);
-    });
-    boardRows.forEach((row, index) => {
-      row.trackIndex = index;
-    });
   }
 
   const rows = [...rowMap.values()].sort((a, b) => {
