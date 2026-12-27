@@ -10,12 +10,40 @@
 | --- | --- | --- |
 | `/` | 官网首页 | 公开 |
 | `/features` | 功能介绍 | 公开 |
+| `/articles` | 文章列表与详情 | 公开 |
 | `/login` | 邮箱密码登录与注册 | 公开 |
 | `/workbench` | 默认跳转周期演变 | 需要登录 |
 | `/workbench/echelon` | 板块梯队跨日视图 | 需要登录 |
 | `/workbench/narratives` | 分词台账 | 需要登录 |
-| `/workbench/dev-plan` | 开发计划 | 需要登录 |
+| `/workbench/docs` | 文档列表与详情（开发计划等） | 需要登录 |
+| `/workbench/dev-plan` | 跳转 `/workbench/docs/dev-plan` | 需要登录 |
 | `/workbench/api-test` | 同花顺接口调试 | 需要登录 |
+
+## 内容管理
+
+文章以仓库内 Markdown 文件为唯一来源，通过 Git 提交后随部署生效：
+
+| 目录 | 展示位置 | 说明 |
+| --- | --- | --- |
+| `content/public/` | 官网 `/articles` | 公开文章 |
+| `content/workbench/` | 工作台 `/workbench/docs` | 仅登录后可见的内部文档 |
+| `content/shared/` | 官网与工作台都展示 | 两边共用文章 |
+
+- 文件名即 URL slug，使用小写英文、数字与连字符（如 `dev-plan.md`），全库唯一；文章平铺在分区目录内，不建子目录。
+- 文件头使用 YAML front matter，`title`、`date`（`YYYY-MM-DD`）必填，`description`、`updated`、`tags`、`draft`（默认 `false`）、`order`（同日期排序靠前）可选：
+
+  ```markdown
+  ---
+  title: 开发计划
+  description: 想法与待办记录
+  date: 2026-12-27
+  tags: [开发计划]
+  ---
+  ```
+
+- `draft: true` 仅在非生产环境可见；列表按 `date` 倒序、`order` 升序、标题顺序排列。
+- 页面会用 front matter 的 `title` 渲染文章标题，正文不要再写一级标题（`#`），从 `##` 开始即可。
+- 图片等静态资源放 `public/images/`，文章内使用 `/images/...` 绝对路径引用。
 
 ## 开发
 

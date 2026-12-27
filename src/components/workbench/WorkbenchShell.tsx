@@ -9,7 +9,7 @@ import { TimeRangeControl } from "@/components/workbench/TimeRangeControl";
 const NAV_ITEMS = [
   { href: "/workbench/echelon", label: "周期演变", description: "个股跨日追踪" },
   { href: "/workbench/narratives", label: "分词台账", description: "涨停原因拆词明细" },
-  { href: "/workbench/dev-plan", label: "开发计划", description: "想法与待办记录" },
+  { href: "/workbench/docs", label: "文档", description: "开发计划与说明" },
   { href: "/workbench/api-test", label: "接口测试", description: "同花顺数据调试" },
 ];
 

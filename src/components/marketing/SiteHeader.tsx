@@ -32,6 +32,16 @@ export function SiteHeader({ userEmail }: Props) {
               龙头战法模式
             </Link>
             <Link
+              href="/articles"
+              className={
+                pathname.startsWith("/articles")
+                  ? "text-accent"
+                  : "text-inkMuted hover:text-ink"
+              }
+            >
+              文章
+            </Link>
+            <Link
               href="/about"
               className={pathname === "/about" ? "text-accent" : "text-inkMuted hover:text-ink"}
             >
