@@ -71,22 +71,6 @@ type Props = {
 };
 
 type FilterMode = "all" | "recognition";
-/** 按板块内最高连板筛选 */
-type HeightFilter = "all" | "le2" | "le3" | "ge3";
-
-const HEIGHT_OPTIONS: { id: HeightFilter; label: string }[] = [
-  { id: "all", label: "不限" },
-  { id: "le2", label: "2板内" },
-  { id: "le3", label: "3板内" },
-  { id: "ge3", label: "3板以上" },
-];
-
-function matchHeight(maxBoard: number, filter: HeightFilter): boolean {
-  if (filter === "le2") return maxBoard <= 2;
-  if (filter === "le3") return maxBoard <= 3;
-  if (filter === "ge3") return maxBoard >= 3;
-  return true;
-}
 
 const FILTER_OPTIONS: { id: FilterMode; label: string }[] = [
   { id: "all", label: "全部" },
@@ -111,7 +95,6 @@ export function EchelonWorkbench({
 }: Props) {
   const [presetId, setPresetId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
   const [filter, setFilter] = useState<FilterMode>("all");
-  const [heightFilter, setHeightFilter] = useState<HeightFilter>("all");
   const [showPower, setShowPower] = useState(false);
   const [mergeOpen, setMergeOpen] = useState(false);
   const [merges, setMerges] = useState<BoardMergeGroup[]>(() => initialMerges ?? []);
@@ -643,19 +626,6 @@ export function EchelonWorkbench({
 
   const activeTheme = theme;
 
-  /** 可见时间范围内每个板块的最高连板高度 */
-  const maxBoardByTheme = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const day of visibleDays) {
-      for (const item of viewSnapshot.limitUpByDay[day.date] ?? []) {
-        const name = item.limit_up_reason?.trim() || "未分类";
-        const cnt = item.continue_day_cnt;
-        if (cnt > (map.get(name) ?? 0)) map.set(name, cnt);
-      }
-    }
-    return map;
-  }, [viewSnapshot.limitUpByDay, visibleDays]);
-
   const gridData = useMemo(() => {
     const visibleSet = new Set(visibleDays.map((d) => d.date));
     const windowStart = visibleDays[0]?.date ?? "";
@@ -668,9 +638,7 @@ export function EchelonWorkbench({
     const rows = fullGrid.rows
       .filter(
         (row) =>
-          trackedThemes.has(row.themeName) &&
-          (!activeTheme || row.themeName === activeTheme) &&
-          matchHeight(maxBoardByTheme.get(row.themeName) ?? 1, heightFilter)
+          trackedThemes.has(row.themeName) && (!activeTheme || row.themeName === activeTheme)
       )
       .map((row) => {
         const cells: typeof row.cells = {};
@@ -684,7 +652,7 @@ export function EchelonWorkbench({
       .filter((row) => Object.keys(row.cells).length > 0);
 
     return { days: visibleDays, rows };
-  }, [fullGrid, visibleDays, lifecycles, activeTheme, maxBoardByTheme, heightFilter]);
+  }, [fullGrid, visibleDays, lifecycles, activeTheme]);
 
   /** 板块展示名（分词 · 创建日期），合并弹窗与网格标注共用 */
   const boardLabels = useMemo(() => {
@@ -747,30 +715,6 @@ export function EchelonWorkbench({
 
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <div className="flex items-center gap-2">
-          <span className="text-[13px] font-medium text-ink" title="按板块内最高连板筛选，其他板块不显示">
-            高度
-          </span>
-          <div className="flex items-center gap-0.5 rounded-md border border-line bg-surface p-0.5">
-            {HEIGHT_OPTIONS.map((option) => {
-              const active = heightFilter === option.id;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  onClick={() => setHeightFilter(option.id)}
-                  aria-pressed={active}
-                  className={`rounded px-2 py-1 text-xs leading-4 transition-colors ${
-                    active
-                      ? "bg-accent/10 font-medium text-accent"
-                      : "text-inkMuted hover:text-ink"
-                  }`}
-                >
-                  {option.label}
-                </button>
-              );
-            })}
-          </div>
-
           <button
             type="button"
             onClick={() => setShowPower((prev) => !prev)}
