@@ -20,12 +20,16 @@ import type {
  * - 板块来源：当日涨停原因拆词聚类（≥4 家成组），一 token 一板块（不做任何语义归并）；
  *   板块成员 = 当日涨停原因含该分词的个股（一股多分词多归属，家数按股票去重）。
  * - 板块库：成组的分词按「同名 + 轮次」实例化为板块实例（boardKey = `${name}@${startDate}`），
- *   合并已有 registry（已有实例一律保留），按龙头回撤 50% 结束跟踪。
+ *   启动日自首次成组日向前回看该分词首次有效涨停日（最多 START_BACKFILL_TRADING_DAYS 个交易日），
+ *   合并已有 registry（已有实例一律保留，旧口径实例原地前移 startDate），按龙头回撤 50% 结束跟踪。
  * - 验证层：板块实例区间内计算涨停梯队、最高板、活口、封板率 → 数据驱动周期阶段。
  * - 分词台账：逐日全部 token 统计（含噪声过滤 / 未达阈值），由 market-data 落盘供分词优化回溯。
  */
 
 export const MIN_NARRATIVE_STOCKS = 4; // 分词至少覆盖 4 家涨停才成组（过滤独立个股利好）
+
+/** 板块启动日相对首次成组日最多向前回看的交易日数（约一周，覆盖周末/单日断档） */
+export const START_BACKFILL_TRADING_DAYS = 5;
 
 /** 板块活跃度的「近期」口径：最新交易日及之前 4 个交易日 */
 export const RECENT_BOARD_DAYS = 5;
@@ -265,7 +269,10 @@ export function sortBoardMetaEntries(
 
 type LifecycleCandidate = {
   name: string;
+  /** 启动日：首次成组日向前回看窗口内，该分词首次出现有效涨停的日期 */
   startDate: string;
+  /** 首次成组日（旧口径的 startDate，用于识别并迁移旧板块实例） */
+  firstGroupedDate: string;
   endDate: string | null;
   groupedDates: string[];
 };
@@ -303,6 +310,8 @@ function buildLifecycleCandidates(
   };
   const lifecycles: ThemeLifecycle[] = computeThemeLifecycles(tempSnapshot);
   const latestDate = days[days.length - 1].date;
+  const dayIndexByDate = new Map<string, number>();
+  days.forEach((day, index) => dayIndexByDate.set(day.date, index));
 
   const candidates: LifecycleCandidate[] = [];
   for (const lc of lifecycles) {
@@ -316,9 +325,26 @@ function buildLifecycleCandidates(
       }
     }
     if (groupedDates.length === 0) continue;
+    const firstGroupedDate = groupedDates[0];
+    const firstGroupedIndex = dayIndexByDate.get(firstGroupedDate) ?? 0;
+    // 启动日向前回看：成组日之前该分词已有个股涨停的日子也算板块起点（不跨生命周期轮次、不越出当前窗口）
+    const lookbackStartDate =
+      days[Math.max(0, firstGroupedIndex - START_BACKFILL_TRADING_DAYS)]?.date ??
+      firstGroupedDate;
+    let startDate = firstGroupedDate;
+    for (let index = 0; index <= firstGroupedIndex; index += 1) {
+      const day = days[index];
+      if (day.date < lc.startDate || day.date < lookbackStartDate) continue;
+      const activeItems = tokenLimitUpByDay[day.date] ?? [];
+      if (activeItems.some((item) => item.limit_up_reason === lc.reason)) {
+        startDate = day.date;
+        break;
+      }
+    }
     candidates.push({
       name: lc.reason,
-      startDate: groupedDates[0],
+      startDate,
+      firstGroupedDate,
       endDate: lc.endDate ?? null,
       groupedDates,
     });
@@ -341,6 +367,8 @@ function sameDates(a: string[], b: string[]): boolean {
  * 合并已有板块库与当前窗口候选实例：
  * - 已有实例一律保留，不删除；
  * - 同名 + 同 start_date → 复用原 boardKey，更新 groupedDates（并集）与 endDate；
+ * - 同名且旧实例 start_date 落在 [candidate.startDate, candidate.firstGroupedDate] → 视为旧口径实例，
+ *   复用原 boardKey 并把 start_date 前移到新启动日（不迁移用户对 boardKey 的引用）；
  * - 已有实例 start_date < windowStart 且 end_date 为 null → 视为窗口前延续，复用原 boardKey；
  * - 其余候选 → 新建实例（boardKey = `${name}@${startDate}`）。
  */
@@ -379,6 +407,33 @@ function mergeBoardRegistry(input: {
         groupedDates,
         endDate,
         updatedAt: changed ? now : exact.updatedAt,
+      };
+      continue;
+    }
+
+    // 旧口径实例迁移：旧实例 startDate 为首次成组日，落在新启动日区间内则复用原 boardKey，仅前移 startDate
+    const legacy = existingForName.find(
+      (record) =>
+        !matchedExisting.has(record.boardKey) &&
+        record.startDate >= candidate.startDate &&
+        record.startDate <= candidate.firstGroupedDate
+    );
+    if (legacy) {
+      matchedExisting.add(legacy.boardKey);
+      const startDate =
+        candidate.startDate < legacy.startDate ? candidate.startDate : legacy.startDate;
+      const groupedDates = unionSortedDates(legacy.groupedDates, candidate.groupedDates);
+      const endDate = candidate.endDate ?? legacy.endDate;
+      const changed =
+        startDate !== legacy.startDate ||
+        !sameDates(groupedDates, legacy.groupedDates) ||
+        endDate !== legacy.endDate;
+      merged[legacy.boardKey] = {
+        ...legacy,
+        startDate,
+        groupedDates,
+        endDate,
+        updatedAt: changed ? now : legacy.updatedAt,
       };
       continue;
     }
