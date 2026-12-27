@@ -747,17 +747,6 @@ export function EchelonWorkbench({
 
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <div className="flex items-center gap-2">
-          <span className="text-[13px] font-medium text-ink">视角</span>
-          <div className="flex items-center gap-0.5 rounded-md border border-line bg-surface p-0.5">
-            <button
-              type="button"
-              aria-pressed
-              className="rounded bg-accent px-2.5 py-1 text-[13px] font-medium leading-4 text-onAccent"
-            >
-              板块视角
-            </button>
-          </div>
-
           <span className="text-[13px] font-medium text-ink" title="按板块内最高连板筛选，其他板块不显示">
             高度
           </span>
