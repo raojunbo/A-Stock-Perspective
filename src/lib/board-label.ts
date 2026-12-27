@@ -1,6 +1,6 @@
 import type { BoardMetaSummary, BoardRecord } from "./types";
 
-/** 板块实例展示名：分词名 · 创建日期（同名实例按创建日期区分） */
+/** 板块实例展示名：分词名 · 启动日（同名实例按启动日区分） */
 export function formatBoardLabel(
   board: Pick<BoardRecord, "name" | "startDate"> | Pick<BoardMetaSummary, "name" | "startDate"> | null | undefined
 ): string {

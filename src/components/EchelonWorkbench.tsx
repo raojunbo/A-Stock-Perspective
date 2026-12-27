@@ -705,14 +705,18 @@ export function EchelonWorkbench({
     return map;
   }, [merges]);
 
-  /** 弹窗里的板块：与左栏同口径，按创建日期倒序（越靠近现在越靠前），同一天按名称 */
+  /** 弹窗里的板块：与左栏同口径，按成组日（进入视野）倒序（越靠近现在越靠前），同一天按名称 */
   const mergeCandidates = useMemo<MergeCandidate[]>(() => {
+    const groupedOf = (record: { groupedDates: string[]; startDate: string }) =>
+      record.groupedDates[0] ?? record.startDate;
     return Object.values(boardRegistry ?? {})
-      .sort((a, b) =>
-        a.startDate === b.startDate
+      .sort((a, b) => {
+        const groupedA = groupedOf(a);
+        const groupedB = groupedOf(b);
+        return groupedA === groupedB
           ? a.name.localeCompare(b.name, "zh-Hans-CN")
-          : b.startDate.localeCompare(a.startDate)
-      )
+          : groupedB.localeCompare(groupedA);
+      })
       .map((record) => ({
         boardKey: record.boardKey,
         name: record.name,

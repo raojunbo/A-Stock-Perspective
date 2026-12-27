@@ -245,6 +245,7 @@ export function buildSnapshotFromBoardData(input: BoardSnapshotInput): MarketSna
       boardKey: record.boardKey,
       name: record.name,
       startDate: record.startDate,
+      groupedDate: record.groupedDates[0] ?? record.startDate,
       endDate: record.endDate,
       rank: 0,
       latestCount: latest?.limitUpCount ?? 0,

@@ -464,10 +464,12 @@ export function EchelonGrid({
       .filter((group) => group.rows.length > 0);
   }, [themeGroups, filter, recognition]);
 
-  /** 特别关注的板块置顶；其余一律按创建日期排序，越靠近现在越靠前（同一天按名称，同名时系统板块在前） */
+  /** 特别关注的板块置顶；其余按成组日（进入视野的日期）排序，越靠近现在越靠前（同一天按名称，同名时系统板块在前） */
   const sortedGroups = useMemo(() => {
-    const startOf = (key: string) =>
-      boardMeta?.[key]?.startDate ?? lifecycleMap.get(key)?.startDate ?? "";
+    const startOf = (key: string) => {
+      const meta = boardMeta?.[key];
+      return meta?.groupedDate ?? meta?.startDate ?? lifecycleMap.get(key)?.startDate ?? "";
+    };
     return [...groups].sort((a, b) => {
       const followDiff =
         Number(isFollowedBoard(b.key, followedSet, mergeByGroupKey)) -
@@ -487,6 +489,11 @@ export function EchelonGrid({
   /** 分组在某日期的周期阶段 */
   const stageForGroup = (groupKey: string, date: string) =>
     themeStages?.get(groupKey)?.get(date);
+
+  /** 板块日期展示：与最新交易日同年时省略年份（完整日期放 tooltip） */
+  const latestYear = (days[days.length - 1]?.date ?? "").slice(0, 4);
+  const shortDate = (value: string | undefined) =>
+    value ? (value.slice(0, 4) === latestYear ? value.slice(5) : value) : "";
 
   /** 分组对应的板块汇总 */
   const metaForGroup = (groupKey: string): BoardMetaSummary | undefined =>
@@ -1144,6 +1151,7 @@ export function EchelonGrid({
             const lc = lifecycleMap.get(group.key);
             const boardName = meta?.name ?? group.key;
             const startDate = meta?.startDate ?? lc?.startDate;
+            const groupedDate = meta?.groupedDate;
             const mergeGroup = isVirtualBoardKey(group.key)
               ? mergeByGroupKey.get(mergeGroupKeyOf(group.key))
               : undefined;
@@ -1207,15 +1215,26 @@ export function EchelonGrid({
                         )}
                       </span>
                     </span>
-                    {startDate || mergeGroup ? (
-                      <span className="truncate pl-4 pr-6 text-[11px] leading-3 text-inkDim">
-                        {mergeGroup
-                          ? isCustomBoardKey(group.key)
-                            ? "自定义"
-                            : `合并 ${mergeGroup.boardKeys.length} 个板块`
+                    {startDate || groupedDate || mergeGroup ? (
+                      <span
+                        className="truncate pl-4 pr-6 text-[11px] leading-3 text-inkDim"
+                        title={
+                          startDate || groupedDate
+                            ? `启动日（板块内最先涨停）：${startDate ?? "-"}；成组日（首次≥4家成组、进入视野）：${groupedDate ?? startDate ?? "-"}`
+                            : undefined
+                        }
+                      >
+                        {startDate ? `启动 ${shortDate(startDate)}` : ""}
+                        {groupedDate && groupedDate !== startDate
+                          ? ` · 成组 ${shortDate(groupedDate)}`
                           : ""}
-                        {mergeGroup && startDate ? " · " : ""}
-                        {startDate ? `创建于 ${startDate}` : ""}
+                        {mergeGroup
+                          ? `${startDate || groupedDate ? " · " : ""}${
+                              isCustomBoardKey(group.key)
+                                ? "自定义"
+                                : `合并 ${mergeGroup.boardKeys.length} 个板块`
+                            }`
+                          : ""}
                       </span>
                     ) : null}
                   </button>

@@ -164,7 +164,10 @@ export type StockDailyPrice = {
 export type BoardMetaSummary = {
   boardKey: string;
   name: string;
+  /** 启动日：板块内最先涨停的日期 */
   startDate: string;
+  /** 成组日：首次达到成组阈值（进入视野）的日期 */
+  groupedDate: string;
   endDate: string | null;
   rank: number;
   /** 最新交易日涨停家数 */

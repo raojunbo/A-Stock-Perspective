@@ -197,7 +197,7 @@ type BoardActivity = {
  * 1. 今日有涨停：最高连板 → 今日涨停家数 → 活口 → 近期累计涨停家数；
  * 2. 今日没有但近期有涨停：近期累计涨停家数 → 近期最高连板 → 最后一天有涨停的日期；
  * 3. 近期都没有涨停：最后一天有涨停的日期，新的在前。
- * 以上都相同时依次比较创建日（新的在前）和名称。
+ * 以上都相同时依次比较成组日（进入视野的日期，新的在前）和名称。
  */
 export function sortBoardMetaEntries(
   entries: BoardMetaSummary[],
@@ -257,8 +257,8 @@ export function sortBoardMetaEntries(
         return b.lastActiveDate.localeCompare(a.lastActiveDate);
       }
     }
-    if (left.entry.startDate !== right.entry.startDate) {
-      return right.entry.startDate.localeCompare(left.entry.startDate);
+    if (left.entry.groupedDate !== right.entry.groupedDate) {
+      return right.entry.groupedDate.localeCompare(left.entry.groupedDate);
     }
     return left.entry.name.localeCompare(right.entry.name, "zh-Hans-CN");
   });
@@ -647,6 +647,7 @@ export function buildConceptFusion(input: {
       boardKey: record.boardKey,
       name: record.name,
       startDate: record.startDate,
+      groupedDate: record.groupedDates[0] ?? record.startDate,
       endDate: record.endDate,
       rank: 0,
       latestCount: latest?.limitUpCount ?? 0,
