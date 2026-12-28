@@ -968,6 +968,8 @@ export function EchelonWorkbench({
           initialFavorites={initialFavorites}
           initialStockOrder={initialStockOrder}
           initialStages={initialStages}
+          stockPricesByDay={stockPricesByDay}
+          keyboardEnabled={!mergeOpen}
         />
       )}
 

@@ -105,6 +105,8 @@ type StockDailyPriceRow = {
   prev_price: number | null;
   price_change: number | null;
   price_change_ratio_pct: number | null;
+  volume: number | null;
+  turnover: number | null;
   adjust: string | null;
   continue_day_cnt: number | null;
   limit_up_style: string | null;
@@ -180,8 +182,8 @@ function rowToPrice(row: StockDailyPriceRow): StockDailyPrice {
     prevPrice: num(row.prev_price),
     priceChange: num(row.price_change),
     priceChangeRatioPct: num(row.price_change_ratio_pct),
-    volume: 0,
-    turnover: 0,
+    volume: num(row.volume),
+    turnover: num(row.turnover),
     adjust,
     continueDayCnt: row.continue_day_cnt,
     limitUpStyle: parseLimitUpBoardStyle(row.limit_up_style),
@@ -520,7 +522,7 @@ export const loadBoardPageData = cache(async (): Promise<BoardPageData> => {
               supabase
                 .from("stock_daily_prices")
                 .select(
-                  "thscode, trade_date, date_ms, ticker, open_price, high_price, low_price, close_price, prev_price, price_change, price_change_ratio_pct, adjust, continue_day_cnt, limit_up_style, limit_up_time, open_times, seal_money, max_seal_money",
+                  "thscode, trade_date, date_ms, ticker, open_price, high_price, low_price, close_price, prev_price, price_change, price_change_ratio_pct, volume, turnover, adjust, continue_day_cnt, limit_up_style, limit_up_time, open_times, seal_money, max_seal_money",
                   withCount ? { count: "exact" } : undefined
                 )
                 .gte("trade_date", shiftDate(latestDate, -PRICE_WINDOW_DAYS))

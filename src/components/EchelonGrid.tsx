@@ -25,7 +25,10 @@ import { LIMIT_UP_STYLE_DESCRIPTIONS } from "@/lib/limit-up-style";
 import { buildPowerChart } from "@/lib/power-chart";
 import type { ThemeLifecycle } from "@/lib/theme-lifecycle";
 import { PowerChart } from "@/components/PowerChart";
-import { formatBoardLabel } from "@/lib/board-label";
+import { StockChart } from "@/components/StockChart";
+import { buildStockChartBars } from "@/lib/stock-chart";
+import { boardRowId, formatBoardLabel } from "@/lib/board-label";
+import type { StockDailyPrice } from "@/lib/types";
 import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 
@@ -246,10 +249,14 @@ function CellContent({
 function DataRow({
   row,
   days,
+  selected,
+  onSelect,
   onContextMenu,
 }: {
   row: GridRow;
   days: EchelonGridData["days"];
+  selected?: boolean;
+  onSelect?: (row: GridRow) => void;
   onContextMenu: (
     row: GridRow,
     el: HTMLElement,
@@ -258,7 +265,10 @@ function DataRow({
 }) {
   return (
     <div
-      className="flex"
+      className={`flex cursor-pointer ${
+        selected ? "outline outline-1 -outline-offset-1 outline-accent/60" : ""
+      }`}
+      onClick={() => onSelect?.(row)}
       onContextMenu={(event) => {
         event.preventDefault();
         onContextMenu(row, event.currentTarget, {
@@ -328,6 +338,10 @@ type Props = {
   initialStockOrder?: Record<string, string[]>;
   /** 当前用户手填的板块周期阶段（boardKey -> 交易日 -> 阶段）；无用户时降级为本地 localStorage */
   initialStages?: Record<string, Record<string, ThemeStageLabel>>;
+  /** 每日行情（stock_daily_prices）：个股日 K 图表数据源 */
+  stockPricesByDay?: Record<string, Record<string, StockDailyPrice>>;
+  /** 键盘 ↑↓ 切换股票是否可用（合并弹窗打开等场景禁用） */
+  keyboardEnabled?: boolean;
 };
 
 export function EchelonGrid({
@@ -343,6 +357,8 @@ export function EchelonGrid({
   initialFavorites,
   initialStockOrder,
   initialStages,
+  stockPricesByDay,
+  keyboardEnabled = true,
 }: Props) {
   const { days, rows } = data;
   const [stockOrder, setStockOrder] = useState<Record<string, string[]>>(() => ({
@@ -627,6 +643,48 @@ export function EchelonGrid({
       return a.key.localeCompare(b.key, "zh-Hans-CN");
     });
   }, [groups, followedSet, mergeByGroupKey, boardMeta, lifecycleMap]);
+
+  /** 当前选中的股票（按板块 + 代码定位，同一只股票可属于多个板块） */
+  const [selected, setSelected] = useState<{
+    boardKey: string;
+    thscode: string;
+  } | null>(null);
+
+  /** 键盘导航清单：按左栏当前可见且已展开的股票行顺序展开（含筛选 / 置顶 / 自定义排序） */
+  const navItems = useMemo(() => {
+    const items: { boardKey: string; row: GridRow }[] = [];
+    for (const group of sortedGroups) {
+      if (collapsed.has(group.key)) continue;
+      for (const row of group.rows) {
+        items.push({ boardKey: group.key, row });
+      }
+    }
+    return items;
+  }, [sortedGroups, collapsed]);
+
+  const selectedItem = useMemo(() => {
+    if (!selected) return null;
+    return (
+      navItems.find(
+        (item) =>
+          item.boardKey === selected.boardKey &&
+          item.row.thscode === selected.thscode
+      ) ?? null
+    );
+  }, [selected, navItems]);
+
+  const selectedIndex = selectedItem ? navItems.indexOf(selectedItem) : -1;
+
+  const selectedBars = useMemo(() => {
+    if (!selected || !selectedItem) return [];
+    return buildStockChartBars(
+      selected.thscode,
+      selectedItem.row.displayName,
+      stockPricesByDay ?? {}
+    );
+  }, [selected, selectedItem, stockPricesByDay]);
+
+  const closeSelected = useCallback(() => setSelected(null), []);
 
   /** 分组在某日期的用户手填周期阶段 */
   const stageForGroup = (groupKey: string, date: string) =>
@@ -1211,6 +1269,82 @@ export function EchelonGrid({
     syncing.current = false;
   }, []);
 
+  // 选中项在筛选 / 折叠 / 数据变化后不再可见时自动关闭面板
+  useEffect(() => {
+    if (!selected) return;
+    const exists = navItems.some(
+      (item) =>
+        item.boardKey === selected.boardKey &&
+        item.row.thscode === selected.thscode
+    );
+    if (!exists) setSelected(null);
+  }, [selected, navItems]);
+
+  // 键盘导航：↑↓ 跨板块连续切换可见股票行，ESC 关闭面板 / 菜单
+  useEffect(() => {
+    if (!selected || !keyboardEnabled) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+      if (event.key === "Escape") {
+        if (menu) {
+          setMenu(null);
+          return;
+        }
+        if (stageMenu) {
+          setStageMenu(null);
+          return;
+        }
+        setSelected(null);
+        return;
+      }
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      event.preventDefault();
+      const current = navItems.findIndex(
+        (item) =>
+          item.boardKey === selected.boardKey &&
+          item.row.thscode === selected.thscode
+      );
+      if (current < 0) return;
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      const next = Math.max(0, Math.min(navItems.length - 1, current + delta));
+      if (next === current) return;
+      const item = navItems[next];
+      setSelected({ boardKey: item.boardKey, thscode: item.row.thscode });
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selected, keyboardEnabled, navItems, menu, stageMenu]);
+
+  // 选中行保持在左栏可视区（只滚左栏容器，右侧日期网格经 onLabelScroll 同步）
+  useEffect(() => {
+    if (!selected) return;
+    const container = labelScrollRef.current;
+    if (!container) return;
+    const rowEl = container.querySelector<HTMLElement>(
+      `[data-stock-board="${CSS.escape(selected.boardKey)}"][data-stock-thscode="${CSS.escape(selected.thscode)}"]`
+    );
+    if (!rowEl) return;
+    const containerRect = container.getBoundingClientRect();
+    const rowRect = rowEl.getBoundingClientRect();
+    if (rowRect.top < containerRect.top) {
+      container.scrollTop -= containerRect.top - rowRect.top;
+    } else if (rowRect.bottom > containerRect.bottom) {
+      container.scrollTop += rowRect.bottom - containerRect.bottom;
+    }
+  }, [selected]);
+
   // 鼠标按住拖动即可横向滑动，类似拖动滑块
   const dragState = useRef<{
     startX: number;
@@ -1312,10 +1446,11 @@ export function EchelonGrid({
 
   return (
     <div
-      className={`flex w-full min-w-0 flex-col overflow-hidden rounded-lg border border-line bg-canvas ${
+      className={`relative flex w-full min-w-0 flex-col overflow-hidden rounded-lg border border-line bg-canvas ${
         resizingLabel ? "select-none" : ""
       }`}
     >
+      <div className="flex min-w-0 flex-col">
       {/* 夺权图：显示时撑开高度，整个表格随之下移 */}
       <div
         className={`grid shrink-0 transition-[grid-template-rows,opacity] duration-300 ease-out ${
@@ -1544,6 +1679,12 @@ export function EchelonGrid({
                 {!isCollapsed
                   ? group.rows.map((row, indexInGroup) => {
                       const mark = recognition[row.id];
+                      const isSelected =
+                        selected?.boardKey === group.key &&
+                        selected.thscode === row.thscode;
+                      const isDragging =
+                        draggingStock?.boardKey === group.key &&
+                        draggingStock.thscode === row.thscode;
                       return (
                         <div
                           key={`${row.id}-label`}
@@ -1554,7 +1695,10 @@ export function EchelonGrid({
                               suppressStockClickRef.current = false;
                               return;
                             }
-                            window.alert(`点击了 ${row.displayName}（${row.thscode}）`);
+                            setSelected({
+                              boardKey: group.key,
+                              thscode: row.thscode,
+                            });
                           }}
                           onContextMenu={(event) => {
                             event.preventDefault();
@@ -1567,13 +1711,20 @@ export function EchelonGrid({
                             startStockDrag(event, group.key, row, group.rows)
                           }
                           className={`group/row relative flex min-h-[48px] cursor-pointer select-none flex-col justify-center border-b border-line/40 py-1 pl-9 pr-6 last:border-b-0 hover:bg-line/40 active:bg-line/50 ${
-                            draggingStock?.boardKey === group.key &&
-                            draggingStock.thscode === row.thscode
+                            isDragging
                               ? "z-30 cursor-grabbing bg-accent/15 ring-2 ring-inset ring-accent/70"
-                              : ""
+                              : isSelected
+                                ? "bg-accent/10 ring-1 ring-inset ring-accent/50"
+                                : ""
                           }`}
-                          title={`${row.displayName} ${row.thscode}（右键标记辨识度，长按拖动调整顺序）`}
+                          title={`${row.displayName} ${row.thscode}（点击查看K线，右键标记辨识度，长按拖动调整顺序）`}
                         >
+                          {isSelected ? (
+                            <span
+                              className="absolute inset-y-0 left-0 w-[3px] bg-accent"
+                              aria-hidden
+                            />
+                          ) : null}
                           <div className="flex min-w-0 items-center gap-1 text-[13px] font-medium text-ink">
                             <span className="truncate">{row.displayName}</span>
                             {mark ? (
@@ -1714,6 +1865,13 @@ export function EchelonGrid({
                           key={row.id}
                           row={row}
                           days={days}
+                          selected={
+                            selected?.boardKey === group.key &&
+                            selected.thscode === row.thscode
+                          }
+                          onSelect={(target) =>
+                            setSelected({ boardKey: group.key, thscode: target.thscode })
+                          }
                           onContextMenu={handleStockContextMenu}
                         />
                       ))
@@ -1858,6 +2016,33 @@ export function EchelonGrid({
             ) : null}
           </div>
         </>
+      ) : null}
+      </div>
+
+      {selected && selectedItem ? (
+        <aside
+          className="absolute inset-y-0 right-0 z-30 flex flex-col border-l border-line bg-canvas shadow-[-10px_0_24px_-12px_rgba(0,0,0,0.35)]"
+          style={{ left: labelWidth }}
+          aria-label={`${selectedItem.row.displayName} 日K线图`}
+        >
+          <StockChart
+            name={selectedItem.row.displayName}
+            thscode={selected.thscode}
+            boardName={metaForGroup(selected.boardKey)?.name ?? selected.boardKey}
+            boardTag={
+              isCustomBoardKey(selected.boardKey)
+                ? "自定义"
+                : isMergeBoardKey(selected.boardKey)
+                  ? "临时合并"
+                  : null
+            }
+            recognition={recognition[boardRowId(selected.boardKey, selected.thscode)]}
+            bars={selectedBars}
+            index={selectedIndex}
+            total={navItems.length}
+            onClose={closeSelected}
+          />
+        </aside>
       ) : null}
     </div>
   );
