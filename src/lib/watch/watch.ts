@@ -1,4 +1,9 @@
-import type { ThemeStageLabel } from "@/lib/types";
+import { formatBoardLabel } from "@/lib/board-label";
+import type {
+  BoardMetaSummary,
+  StockDailyPrice,
+  ThemeStageLabel,
+} from "@/lib/types";
 
 export type WatchBoardBrief = {
   tradeDate: string;
@@ -37,12 +42,84 @@ export type SavedWatchTarget = {
   boardAlias: string;
 };
 
+export type WatchStyle = "todo" | "pet";
+
+export type WatchStyleOption = {
+  id: WatchStyle;
+  label: string;
+  description: string;
+  /** 当前是否支持该风格 */
+  supported: boolean;
+};
+
+export const WATCH_STYLE_STORAGE_KEY = "astp-watch-style-v1";
+
+/** 盯盘助手风格：待办清单已支持；宠物养成暂不支持 */
+export const WATCH_STYLE_OPTIONS: WatchStyleOption[] = [
+  {
+    id: "todo",
+    label: "待办清单",
+    description:
+      "伪装成「今日待办」便签小窗，只显示别名和数字，不含股票名称与行情字样",
+    supported: true,
+  },
+  {
+    id: "pet",
+    label: "宠物养成",
+    description: "把盯盘做成宠物养成互动（暂不支持，敬请期待）",
+    supported: false,
+  },
+];
+
+export function isSupportedWatchStyle(value: unknown): value is WatchStyle {
+  return value === "todo";
+}
+
 export const WATCH_STORAGE_KEY = "astp-watch-target-v1";
 export const WATCH_POLL_INTERVAL_MS = 3_000;
 /** 限流/失败后的最大退避间隔 */
 export const WATCH_BACKOFF_MAX_MS = 60_000;
 export const DEFAULT_STOCK_ALIAS = "事项 A";
 export const DEFAULT_BOARD_ALIAS = "项目 1";
+
+/** 由梯队行构建盯盘可选标的（标的 + 所属板块），按板块、股票名排序 */
+export function buildWatchOptions(input: {
+  rows: { thscode: string; displayName: string; themeName: string }[];
+  boardMeta?: Record<string, BoardMetaSummary>;
+  latestDate: string;
+  stockPricesByDay?: Record<string, Record<string, StockDailyPrice>>;
+}): WatchOption[] {
+  const { rows, boardMeta, latestDate, stockPricesByDay } = input;
+  const items = rows.map((row) => {
+    const meta = boardMeta?.[row.themeName];
+    const price = latestDate
+      ? stockPricesByDay?.[latestDate]?.[row.thscode]
+      : undefined;
+    return {
+      thscode: row.thscode,
+      stockName: row.displayName,
+      ticker: price?.ticker || row.thscode.split(".")[0],
+      boardKey: row.themeName,
+      boardLabel: formatBoardLabel(meta) || row.themeName,
+      boardBrief: meta
+        ? {
+            tradeDate: latestDate,
+            limitUpCount: meta.latestCount,
+            maxBoard: meta.latestMaxBoard,
+            aliveCount: meta.latestAliveCount,
+            sealRate: meta.latestSealRate,
+          }
+        : null,
+      initialPrice: price && price.closePrice > 0 ? price.closePrice : null,
+      initialChangePct: price ? price.priceChangeRatioPct : null,
+    } satisfies WatchOption;
+  });
+  return items.sort((a, b) =>
+    a.boardLabel === b.boardLabel
+      ? a.stockName.localeCompare(b.stockName, "zh-Hans-CN")
+      : a.boardLabel.localeCompare(b.boardLabel, "zh-Hans-CN")
+  );
+}
 
 /** 周期阶段 -> 便签里的中性说法 */
 const DISGUISED_STAGE: Record<ThemeStageLabel, string> = {

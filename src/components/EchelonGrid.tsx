@@ -140,34 +140,40 @@ function LabelResizeHandle({
   );
 }
 
+/**
+ * 阶段配色与行情涨跌停同源：涨停红基准 #A62424（深色主题 #9C0C0C）、跌停绿基准 #24A660（深色主题 #0C9C4E）
+ * （见 src/lib/echelon.ts 的 UP_TIER_STYLES / DOWN_TIER_STYLES）
+ * 浅色主题直接用实底，深色主题用基准色半透叠加
+ */
+
 /** 左侧现阶段徽标 / 通用淡底胶囊 */
 const STAGE_BADGE_CLASS: Record<ThemeStageLabel, string> = {
-  冰点: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300",
-  启动: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-  发酵: "bg-amber-500/15 text-amber-800 dark:text-amber-300",
-  高潮: "bg-red-500/15 text-red-700 dark:text-red-300",
-  分歧: "bg-violet-500/15 text-violet-700 dark:text-violet-300",
-  退潮: "bg-slate-500/15 text-slate-600 dark:text-slate-300",
+  冰点: "bg-[#38BDF8]/15 text-[#0C4A6E] dark:text-sky-300",
+  启动: "bg-[#A62424]/15 text-[#A62424] dark:text-red-300",
+  发酵: "bg-[#A62424]/15 text-[#A62424] dark:text-red-300",
+  高潮: "bg-[#A62424]/20 text-[#A62424] dark:text-red-300",
+  分歧: "bg-[#EAB308]/15 text-[#7A5C00] dark:text-yellow-300",
+  退潮: "bg-[#24A660]/20 text-[#1B7A47] dark:text-emerald-300",
 };
 
-/** 右侧日期区阶段格：整格背景 + 文字（浅色实底 100~200，深色 500 半透底） */
+/** 右侧日期区阶段格：整格背景 + 文字（启动/发酵/高潮=涨停红，分歧=黄（暂停缓和），退潮=跌停绿，冰点=冰蓝） */
 const STAGE_CELL_CLASS: Record<ThemeStageLabel, string> = {
-  冰点: "bg-cyan-100 text-cyan-800 dark:bg-cyan-500/20 dark:text-cyan-200",
-  启动: "bg-emerald-100 text-emerald-800 dark:bg-emerald-500/25 dark:text-emerald-200",
-  发酵: "bg-amber-100 text-amber-900 dark:bg-amber-500/25 dark:text-amber-200",
-  高潮: "bg-red-200 text-red-900 dark:bg-red-500/35 dark:text-red-100",
-  分歧: "bg-violet-100 text-violet-800 dark:bg-violet-500/25 dark:text-violet-200",
-  退潮: "bg-slate-200 text-slate-700 dark:bg-slate-500/25 dark:text-slate-200",
+  冰点: "bg-[#D6EAF8] text-[#0C4A6E] dark:bg-[#38BDF8]/25 dark:text-sky-200",
+  启动: "bg-[#A62424] text-white dark:bg-[#9C0C0C]/75 dark:text-white",
+  发酵: "bg-[#A62424] text-white dark:bg-[#9C0C0C]/75 dark:text-white",
+  高潮: "bg-[#A62424] text-white dark:bg-[#9C0C0C]/75 dark:text-white",
+  分歧: "bg-[#F6E3A1] text-[#5F4A00] dark:bg-[#EAB308]/30 dark:text-yellow-100",
+  退潮: "bg-[#24A660] text-zinc-900 dark:bg-[#0C9C4E]/75 dark:text-white",
 };
 
 /** 阶段菜单色点：实色圆点 */
 const STAGE_DOT_CLASS: Record<ThemeStageLabel, string> = {
-  冰点: "bg-cyan-500",
-  启动: "bg-emerald-500",
-  发酵: "bg-amber-500",
-  高潮: "bg-red-500",
-  分歧: "bg-violet-500",
-  退潮: "bg-slate-400",
+  冰点: "bg-[#38BDF8]",
+  启动: "bg-[#A62424]",
+  发酵: "bg-[#A62424]",
+  高潮: "bg-[#A62424]",
+  分歧: "bg-[#EAB308]",
+  退潮: "bg-[#24A660]",
 };
 
 /** 现阶段徽标 tooltip：填写日期与生命周期结束信息 */
@@ -216,7 +222,7 @@ function CellContent({
     ? LIMIT_UP_STYLE_DESCRIPTIONS[cell.limitUpBoardStyle]
     : undefined;
   return (
-    <div className="flex min-h-[48px] flex-col justify-center gap-0.5 px-2 py-1">
+    <div className="flex min-h-[48px] flex-col justify-center gap-0.5 border-b border-line/40 px-2 py-1">
       <div
         className={`flex min-w-0 items-center gap-1 text-[15px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
       >
@@ -240,12 +246,27 @@ function CellContent({
 function DataRow({
   row,
   days,
+  onContextMenu,
 }: {
   row: GridRow;
   days: EchelonGridData["days"];
+  onContextMenu: (
+    row: GridRow,
+    el: HTMLElement,
+    point?: { x: number; y: number }
+  ) => void;
 }) {
   return (
-    <div className="flex border-b border-line/40">
+    <div
+      className="flex"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        onContextMenu(row, event.currentTarget, {
+          x: event.clientX,
+          y: event.clientY,
+        });
+      }}
+    >
       {days.map((day) => {
         const cell = row.cells[day.date];
         const colors = cell ? cellColorClass(cell) : null;
@@ -260,7 +281,7 @@ function DataRow({
             {cell ? (
               <CellContent cell={cell} colors={colors} />
             ) : (
-              <div className="min-h-[48px]" />
+              <div className="min-h-[48px] border-b border-line/40" />
             )}
           </div>
         );
@@ -653,20 +674,46 @@ export function EchelonGrid({
     top: number;
   } | null>(null);
 
-  const openRecognitionMenu = useCallback((row: GridRow, el: HTMLElement) => {
-    const rect = el.getBoundingClientRect();
-    const MENU_WIDTH = 148;
-    const MENU_HEIGHT = 288;
-    const left = Math.max(
-      8,
-      Math.min(rect.left, window.innerWidth - MENU_WIDTH - 8)
-    );
-    const top =
-      rect.bottom + MENU_HEIGHT > window.innerHeight
-        ? Math.max(8, rect.top - MENU_HEIGHT)
-        : rect.bottom + 4;
-    setMenu({ rowId: row.id, name: row.displayName, left, top });
-  }, []);
+  const openRecognitionMenu = useCallback(
+    (row: GridRow, el: HTMLElement, point?: { x: number; y: number }) => {
+      const rect = el.getBoundingClientRect();
+      const MENU_WIDTH = 148;
+      const MENU_HEIGHT = 288;
+      const anchorLeft = point ? point.x : rect.left;
+      const anchorTop = point ? point.y : rect.top;
+      const anchorBottom = point ? point.y : rect.bottom;
+      const left = Math.max(
+        8,
+        Math.min(anchorLeft, window.innerWidth - MENU_WIDTH - 8)
+      );
+      const top =
+        anchorBottom + MENU_HEIGHT > window.innerHeight
+          ? Math.max(8, anchorTop - MENU_HEIGHT)
+          : anchorBottom + 4;
+      setMenu({ rowId: row.id, name: row.displayName, left, top });
+    },
+    []
+  );
+
+  const handleStockContextMenu = useCallback(
+    (row: GridRow, el: HTMLElement, point?: { x: number; y: number }) => {
+      const drag = stockDragRef.current;
+      // 正在拖动排序时不弹菜单；触控板双指 / Ctrl+点击会先触发一次
+      // 左键 pointerdown 进入长按待机，需要清理掉否则会误判为拖动中
+      if (drag?.lifted || drag?.moved) return;
+      stockDragCleanupRef.current?.();
+      stockDragCleanupRef.current = null;
+      stockDragRef.current = null;
+      setDraggingStock(null);
+      // 部分浏览器右击后仍会补发 click，短暂抑制避免又触发左键提示
+      suppressStockClickRef.current = true;
+      window.setTimeout(() => {
+        suppressStockClickRef.current = false;
+      }, 300);
+      openRecognitionMenu(row, el, point);
+    },
+    [openRecognitionMenu]
+  );
 
   const pickRecognition = (value: Recognition | null, restoreAuto = false) => {
     if (!menu) return;
@@ -1382,10 +1429,15 @@ export function EchelonGrid({
               : undefined;
             const followed = isFollowedBoard(group.key, followedSet, mergeByGroupKey);
             const currentStage = latestStageForGroup(group.key);
+            const boardKindTag = isCustomBoardKey(group.key)
+              ? { label: "自定义", className: "bg-violet-500/15 text-violet-700 dark:text-violet-300" }
+              : isMergeBoardKey(group.key)
+                ? { label: "临时合并", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" }
+                : null;
             return (
               <section key={group.key} className="border-b border-line/80">
                 <div
-                  className="relative flex h-12 items-stretch bg-surface/90 hover:bg-line/80"
+                  className="relative flex h-16 items-stretch bg-surface/90 hover:bg-line/80"
                   onMouseEnter={() => setHoveredGroupKey(group.key)}
                   onMouseLeave={() =>
                     setHoveredGroupKey((prev) => (prev === group.key ? null : prev))
@@ -1394,82 +1446,83 @@ export function EchelonGrid({
                 <button
                   type="button"
                   onClick={() => toggleTheme(group.key)}
-                  className="flex h-12 min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 text-left"
+                  className="flex h-16 min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 text-left"
                 >
                     <span className="flex w-full min-w-0 items-start gap-1.5">
                       <span className="mt-0.5 shrink-0 text-[13px] text-inkMuted" aria-hidden>
                         {isCollapsed ? "▶" : "▼"}
                       </span>
-                      <span
-                        className="min-w-0 flex-1 break-words text-[15px] font-semibold leading-5 text-amber-800 dark:text-accent line-clamp-2"
-                        title={
-                          mergeGroup
-                            ? `${formatBoardLabel(meta)}｜${
-                                isCustomBoardKey(group.key) ? "自定义板块｜合并" : "合并"
-                              }自：${mergeGroup.boardKeys.join("、")}`
-                            : meta
-                              ? formatBoardLabel(meta)
-                              : group.key
-                        }
-                      >
-                        {boardName}
-                      </span>
-                      <span className="flex shrink-0 items-center gap-1">
-                        {currentStage ? (
-                          <span
-                            className={`shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[11px] font-medium leading-none ${STAGE_BADGE_CLASS[currentStage.stage]}`}
-                            title={stageTooltip(currentStage.stage, currentStage.date, lc)}
-                          >
-                            {currentStage.stage}
-                          </span>
-                        ) : lc?.status === "ended" ? (
-                          <span
-                            className="shrink-0 whitespace-nowrap rounded bg-line px-1 py-0.5 text-[11px] text-inkMuted"
-                            title={
-                              lc.leaderAtEnd
-                                ? `高标 ${lc.leaderAtEnd.name} 峰值 ${lc.leaderAtEnd.peakPrice.toFixed(2)} → ${lc.leaderAtEnd.lastPrice.toFixed(2)}`
-                                : undefined
-                            }
-                          >
-                            已结束
+                      <span className="flex min-w-0 flex-1 flex-wrap items-start gap-x-1 gap-y-0.5">
+                        <span
+                          className="min-w-0 max-w-full truncate text-[15px] font-semibold leading-5 text-amber-800 dark:text-accent"
+                          title={
+                            mergeGroup
+                              ? `${formatBoardLabel(meta)}｜${
+                                  isCustomBoardKey(group.key) ? "自定义板块｜合并" : "合并"
+                                }自：${mergeGroup.boardKeys.join("、")}`
+                              : meta
+                                ? formatBoardLabel(meta)
+                                : group.key
+                          }
+                        >
+                          {boardName}
+                        </span>
+                        {boardKindTag || currentStage || lc?.status === "ended" ? (
+                          <span className="flex shrink-0 items-start gap-1">
+                            {boardKindTag ? (
+                              <span
+                                className={`mt-0.5 shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[10px] font-medium leading-none ${boardKindTag.className}`}
+                              >
+                                {boardKindTag.label}
+                              </span>
+                            ) : null}
+                            {currentStage ? (
+                              <span
+                                className={`mt-0.5 shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[11px] font-medium leading-none ${STAGE_BADGE_CLASS[currentStage.stage]}`}
+                                title={stageTooltip(currentStage.stage, currentStage.date, lc)}
+                              >
+                                {currentStage.stage}
+                              </span>
+                            ) : lc?.status === "ended" ? (
+                              <span
+                                className="mt-0.5 shrink-0 whitespace-nowrap rounded bg-line px-1 py-0.5 text-[11px] text-inkMuted"
+                                title={
+                                  lc.leaderAtEnd
+                                    ? `高标 ${lc.leaderAtEnd.name} 峰值 ${lc.leaderAtEnd.peakPrice.toFixed(2)} → ${lc.leaderAtEnd.lastPrice.toFixed(2)}`
+                                    : undefined
+                                }
+                              >
+                                已结束
+                              </span>
+                            ) : null}
                           </span>
                         ) : null}
-                        {meta ? (
-                          <span
-                            className="shrink-0 whitespace-nowrap text-xs font-medium text-inkMuted"
-                            title={`今日涨停 ${meta.latestCount} 家 · 最高 ${meta.latestMaxBoard} 板 · 活口 ${meta.latestAliveCount} · 封板率 ${Math.round(meta.latestSealRate * 100)}% · 跟踪 ${group.rows.length} 只`}
-                          >
-                            今日 {meta.latestCount}
-                          </span>
-                        ) : (
-                          <span className="shrink-0 whitespace-nowrap text-xs text-inkMuted">
-                            {group.rows.length}
-                          </span>
-                        )}
                       </span>
                     </span>
-                    {startDate || groupedDate || mergeGroup ? (
-                      <span
-                        className="truncate pl-4 pr-6 text-[11px] leading-3 text-inkDim"
-                        title={
-                          startDate || groupedDate
-                            ? `启动日（板块内最先涨停）：${startDate ?? "-"}；成组日（首次≥4家成组、进入视野）：${groupedDate ?? startDate ?? "-"}`
-                            : undefined
-                        }
-                      >
-                        {startDate ? `启动 ${shortDate(startDate)}` : ""}
-                        {groupedDate && groupedDate !== startDate
-                          ? ` · 成组 ${shortDate(groupedDate)}`
-                          : ""}
-                        {mergeGroup
-                          ? `${startDate || groupedDate ? " · " : ""}${
+                    <span
+                      className="truncate pl-4 pr-6 text-[11px] leading-3 text-inkDim"
+                      title={`启动日（板块内最先涨停）：${startDate ?? "-"}；成组日（首次≥4家成组、进入视野）：${groupedDate ?? startDate ?? "-"}${
+                        mergeGroup
+                          ? `；${
                               isCustomBoardKey(group.key)
-                                ? "自定义"
+                                ? "自定义板块"
                                 : `合并 ${mergeGroup.boardKeys.length} 个板块`
                             }`
-                          : ""}
-                      </span>
-                    ) : null}
+                          : ""
+                      }${
+                        meta
+                          ? `；今日涨停 ${meta.latestCount} 家 · 最高 ${meta.latestMaxBoard} 板 · 活口 ${meta.latestAliveCount} · 封板率 ${Math.round(meta.latestSealRate * 100)}% · 跟踪 ${group.rows.length} 只`
+                          : ""
+                      }`}
+                    >
+                      启动 {startDate ? shortDate(startDate) : "-"} · 成组{" "}
+                      {groupedDate
+                        ? shortDate(groupedDate)
+                        : startDate
+                          ? shortDate(startDate)
+                          : "-"}{" "}
+                      · 今日涨停 {meta ? meta.latestCount : "-"}
+                    </span>
                   </button>
                 <button
                   type="button"
@@ -1496,15 +1549,19 @@ export function EchelonGrid({
                           key={`${row.id}-label`}
                           data-stock-board={group.key}
                           data-stock-thscode={row.thscode}
-                          onClick={(event) => {
+                          onClick={() => {
                             if (suppressStockClickRef.current) {
                               suppressStockClickRef.current = false;
                               return;
                             }
-                            openRecognitionMenu(row, event.currentTarget);
+                            window.alert(`点击了 ${row.displayName}（${row.thscode}）`);
                           }}
                           onContextMenu={(event) => {
-                            if (stockDragRef.current) event.preventDefault();
+                            event.preventDefault();
+                            handleStockContextMenu(row, event.currentTarget, {
+                              x: event.clientX,
+                              y: event.clientY,
+                            });
                           }}
                           onPointerDown={(event) =>
                             startStockDrag(event, group.key, row, group.rows)
@@ -1515,7 +1572,7 @@ export function EchelonGrid({
                               ? "z-30 cursor-grabbing bg-accent/15 ring-2 ring-inset ring-accent/70"
                               : ""
                           }`}
-                          title={`${row.displayName} ${row.thscode}（点击标记辨识度，长按拖动调整顺序）`}
+                          title={`${row.displayName} ${row.thscode}（右键标记辨识度，长按拖动调整顺序）`}
                         >
                           <div className="flex min-w-0 items-center gap-1 text-[13px] font-medium text-ink">
                             <span className="truncate">{row.displayName}</span>
@@ -1629,7 +1686,7 @@ export function EchelonGrid({
                                 ? `板块周期：${stage}（${day.date}），点击修改`
                                 : `点击填写 ${day.date} 板块周期`
                             }
-                            className={`group flex h-12 w-full items-center justify-center px-1 text-[11px] transition-colors ${
+                            className={`group flex h-16 w-full items-center justify-center px-1 text-[11px] transition-colors ${
                               stage
                                 ? `${STAGE_CELL_CLASS[stage]} hover:brightness-95 dark:hover:brightness-110`
                                 : "text-inkDim hover:bg-line/40"
@@ -1653,7 +1710,12 @@ export function EchelonGrid({
                   </div>
                   {!isCollapsed
                     ? group.rows.map((row) => (
-                        <DataRow key={row.id} row={row} days={days} />
+                        <DataRow
+                          key={row.id}
+                          row={row}
+                          days={days}
+                          onContextMenu={handleStockContextMenu}
+                        />
                       ))
                     : null}
                   {groupIndex < sortedGroups.length - 1 ? (
@@ -1672,7 +1734,8 @@ export function EchelonGrid({
         <>
           <div
             className="fixed inset-0 z-40"
-            onClick={() => setMenu(null)}
+            onPointerDown={() => setMenu(null)}
+            onContextMenu={(event) => event.preventDefault()}
             aria-hidden
           />
           <div
