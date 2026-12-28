@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EchelonGrid } from "@/components/EchelonGrid";
 import { BoardMergeDialog, type MergeCandidate } from "@/components/BoardMergeDialog";
+import { WatchLauncher } from "@/components/watch/WatchLauncher";
+import type { WatchOption } from "@/lib/watch/watch";
 import { buildEchelonGrid } from "@/lib/echelon";
 import {
   DEFAULT_TIME_RANGE_ID,
@@ -654,6 +656,41 @@ export function EchelonWorkbench({
     return { days: visibleDays, rows };
   }, [fullGrid, visibleDays, lifecycles, activeTheme]);
 
+  /** 摸鱼盯盘可选标的：当前视图每行的（标的 + 所属板块）组合 */
+  const watchOptions = useMemo<WatchOption[]>(() => {
+    const latestDate = viewSnapshot.days[viewSnapshot.days.length - 1]?.date ?? "";
+    const items = gridData.rows.map((row) => {
+      const meta = viewSnapshot.boardMeta?.[row.themeName];
+      const price = latestDate
+        ? stockPricesByDay?.[latestDate]?.[row.thscode]
+        : undefined;
+      return {
+        thscode: row.thscode,
+        stockName: row.displayName,
+        ticker: price?.ticker || row.thscode.split(".")[0],
+        boardKey: row.themeName,
+        boardLabel: formatBoardLabel(meta) || row.themeName,
+        boardBrief: meta
+          ? {
+              tradeDate: latestDate,
+              limitUpCount: meta.latestCount,
+              maxBoard: meta.latestMaxBoard,
+              aliveCount: meta.latestAliveCount,
+              sealRate: meta.latestSealRate,
+              stage: meta.latestStage,
+            }
+          : null,
+        initialPrice: price && price.closePrice > 0 ? price.closePrice : null,
+        initialChangePct: price ? price.priceChangeRatioPct : null,
+      } satisfies WatchOption;
+    });
+    return items.sort((a, b) =>
+      a.boardLabel === b.boardLabel
+        ? a.stockName.localeCompare(b.stockName, "zh-Hans-CN")
+        : a.boardLabel.localeCompare(b.boardLabel, "zh-Hans-CN")
+    );
+  }, [gridData.rows, viewSnapshot.boardMeta, viewSnapshot.days, stockPricesByDay]);
+
   /** 板块展示名（分词 · 创建日期），合并弹窗与网格标注共用 */
   const boardLabels = useMemo(() => {
     const map: Record<string, string> = {};
@@ -742,6 +779,7 @@ export function EchelonWorkbench({
             合并板块
             {hasTempMerge ? `（${merged.merges.length}）` : ""}
           </button>
+          <WatchLauncher options={watchOptions} />
           <span className="text-xs text-inkDim" title="数据来源：同花顺扶摇">
             同花顺 · {viewSnapshot.days[viewSnapshot.days.length - 1]?.date ?? ""}
           </span>

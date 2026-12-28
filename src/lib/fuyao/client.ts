@@ -11,12 +11,20 @@ const REQUEST_TIMEOUT_MS = 20_000;
 export class FuyaoApiError extends Error {
   readonly code: number | null;
   readonly status?: number;
+  /** 限流原因：rate_limited=请求过快，可退避重试；daily_limited=今日额度已用尽，次日才恢复 */
+  readonly reason?: "rate_limited" | "daily_limited";
 
-  constructor(message: string, code: number | null, status?: number) {
+  constructor(
+    message: string,
+    code: number | null,
+    status?: number,
+    reason?: "rate_limited" | "daily_limited"
+  ) {
     super(message);
     this.name = "FuyaoApiError";
     this.code = code;
     this.status = status;
+    this.reason = reason;
   }
 }
 
@@ -94,9 +102,19 @@ export async function fuyaoGet<T>(
       if (response.status === 429 || body?.code === 4001) {
         const message = body?.message ?? "rate_limited";
         if (message.includes("daily_limited")) {
-          throw new FuyaoApiError("同花顺接口今日额度已用尽", 4001, 429);
+          throw new FuyaoApiError(
+            "同花顺接口今日额度已用尽",
+            4001,
+            429,
+            "daily_limited"
+          );
         }
-        lastError = new FuyaoApiError(`同花顺接口限流：${message}`, 4001, 429);
+        lastError = new FuyaoApiError(
+          `同花顺接口限流：${message}`,
+          4001,
+          429,
+          "rate_limited"
+        );
         retryable = true;
       } else if (response.status >= 500) {
         lastError = new FuyaoApiError(`同花顺接口暂不可用（${response.status}）`, null, response.status);
