@@ -1,4 +1,13 @@
--- 板块库：全局共享，与个人账号无关；写入仅由服务端 service role 执行（cron/重建），登录用户只读
+-- ============================================================================
+-- A股超短大局观 · 板块库与我的跟踪
+-- 系统事实层：board_registry / board_stocks / stock_daily_prices（全局共享，永不清理）
+-- 用户跟踪层：user_tracked_boards / user_tracked_board_stocks / 标注三表（按用户隔离）
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- 系统事实层（保留，写入仅由服务端 service role 执行；登录用户只读）
+-- ----------------------------------------------------------------------------
+
 create table if not exists public.board_registry (
   board_key text primary key,          -- `${name}@${startDate}`
   name text not null,                  -- 涨停原因分词
@@ -9,6 +18,8 @@ create table if not exists public.board_registry (
   updated_at timestamptz not null default now(),
   unique (name, start_date)
 );
+
+create index if not exists idx_board_registry_name on public.board_registry (name);
 
 alter table public.board_registry enable row level security;
 
@@ -90,526 +101,732 @@ create policy "stock_daily_prices_select_authenticated" on public.stock_daily_pr
 grant select on public.stock_daily_prices to authenticated;
 grant all on public.stock_daily_prices to service_role;
 
--- 系统自动标记：全局共享，用户只读；写入仅由服务端 service role 执行
-create table if not exists public.board_auto_marks (
-  board_key text not null references public.board_registry(board_key) on delete cascade,
-  thscode text not null,
-  mark text not null check (mark in ('总龙头','板块龙','卡位龙1','卡位龙2','卡位龙3','无')),
-  rule text,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
-  primary key (board_key, thscode)
-);
+-- ----------------------------------------------------------------------------
+-- 旧用户层清理：本次改版不迁移旧配置，旧表与旧函数全部删除
+-- ----------------------------------------------------------------------------
 
-alter table public.board_auto_marks enable row level security;
+-- 先删表（cascade 会带走触发器与依赖函数），再清理旧函数
+drop table if exists public.user_board_merges cascade;
+drop table if exists public.user_custom_board_stocks cascade;
+drop table if exists public.user_custom_boards cascade;
+drop table if exists public.board_user_favorites cascade;
+drop table if exists public.board_user_marks cascade;
+drop table if exists public.board_user_cycle_stages cascade;
+drop table if exists public.board_user_stock_order cascade;
+drop table if exists public.user_mainline_board cascade;
+drop table if exists public.board_auto_marks cascade;
+drop function if exists public.sync_all_custom_board_member_stocks();
+drop function if exists public.promote_merge_to_custom_board(text, uuid, text);
+drop function if exists public.save_custom_board(uuid, text, text[], jsonb);
+drop function if exists public.rebuild_custom_board_stocks();
 
-drop policy if exists "board_auto_marks_select_authenticated" on public.board_auto_marks;
-create policy "board_auto_marks_select_authenticated" on public.board_auto_marks
-  for select to authenticated using (true);
+-- ----------------------------------------------------------------------------
+-- 用户跟踪层
+-- ----------------------------------------------------------------------------
 
-grant select on public.board_auto_marks to authenticated;
-grant all on public.board_auto_marks to service_role;
-
--- 用户手动标记/覆盖：按用户隔离，board_key 为板块实例唯一键
-create table if not exists public.board_user_marks (
-  user_id uuid not null references auth.users(id) on delete cascade,
-  board_key text not null references public.board_registry(board_key) on delete cascade,
-  thscode text not null,
-  mark text not null check (mark in ('总龙头','板块龙','卡位龙1','卡位龙2','卡位龙3','无')),
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
-  primary key (user_id, board_key, thscode)
-);
-
-alter table public.board_user_marks enable row level security;
-
-drop policy if exists "board_user_marks_select_own" on public.board_user_marks;
-create policy "board_user_marks_select_own" on public.board_user_marks
-  for select using (auth.uid() = user_id);
-drop policy if exists "board_user_marks_insert_own" on public.board_user_marks;
-create policy "board_user_marks_insert_own" on public.board_user_marks
-  for insert with check (auth.uid() = user_id);
-drop policy if exists "board_user_marks_update_own" on public.board_user_marks;
-create policy "board_user_marks_update_own" on public.board_user_marks
-  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
-drop policy if exists "board_user_marks_delete_own" on public.board_user_marks;
-create policy "board_user_marks_delete_own" on public.board_user_marks
-  for delete using (auth.uid() = user_id);
-
-grant select, insert, update, delete on public.board_user_marks to authenticated;
-grant all on public.board_user_marks to service_role;
-
--- 用户级板块合并：只影响本人视图（网格/板块排序/周期演变图），不改动 board_registry / board_stocks
--- 注意：不建到 board_registry 的外键，避免重建板块库时连带清掉用户配置
-create table if not exists public.user_board_merges (
-  user_id uuid not null references auth.users(id) on delete cascade,
-  group_key text not null,             -- 成员板块 key 排序拼接，同一组合唯一
-  name text not null,                  -- 用户自定义组名
-  board_keys text[] not null,          -- 被合并的板块实例 key
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
-  primary key (user_id, group_key)
-);
-
-alter table public.user_board_merges enable row level security;
-
-drop policy if exists "user_board_merges_select_own" on public.user_board_merges;
-create policy "user_board_merges_select_own" on public.user_board_merges
-  for select using (auth.uid() = user_id);
-drop policy if exists "user_board_merges_insert_own" on public.user_board_merges;
-create policy "user_board_merges_insert_own" on public.user_board_merges
-  for insert with check (auth.uid() = user_id);
-drop policy if exists "user_board_merges_update_own" on public.user_board_merges;
-create policy "user_board_merges_update_own" on public.user_board_merges
-  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
-drop policy if exists "user_board_merges_delete_own" on public.user_board_merges;
-create policy "user_board_merges_delete_own" on public.user_board_merges
-  for delete using (auth.uid() = user_id);
-
-grant select, insert, update, delete on public.user_board_merges to authenticated;
-grant all on public.user_board_merges to service_role;
-
--- 合并视图里的辨识度标记以虚拟板块 key（merge:...）落库，去掉 board_key 外键约束
-alter table public.board_user_marks
-  drop constraint if exists board_user_marks_board_key_fkey;
-
--- 用户特别关注的板块：只影响本人列表排序（关注置顶），按用户隔离
--- 注意：不建到 board_registry 的外键，与 board_user_marks 保持一致
-create table if not exists public.board_user_favorites (
-  user_id uuid not null references auth.users(id) on delete cascade,
-  board_key text not null,             -- 被关注的板块实例 key
-  created_at timestamptz not null default now(),
-  primary key (user_id, board_key)
-);
-
-alter table public.board_user_favorites enable row level security;
-
-drop policy if exists "board_user_favorites_select_own" on public.board_user_favorites;
-create policy "board_user_favorites_select_own" on public.board_user_favorites
-  for select using (auth.uid() = user_id);
-drop policy if exists "board_user_favorites_insert_own" on public.board_user_favorites;
-create policy "board_user_favorites_insert_own" on public.board_user_favorites
-  for insert with check (auth.uid() = user_id);
-drop policy if exists "board_user_favorites_update_own" on public.board_user_favorites;
-create policy "board_user_favorites_update_own" on public.board_user_favorites
-  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
-drop policy if exists "board_user_favorites_delete_own" on public.board_user_favorites;
-create policy "board_user_favorites_delete_own" on public.board_user_favorites
-  for delete using (auth.uid() = user_id);
-
-grant select, insert, update, delete on public.board_user_favorites to authenticated;
-grant all on public.board_user_favorites to service_role;
-
--- 用户自定义板块（永久合并产物）：独立实体，与系统板块共存
--- 成员用 board_key 数组逻辑关联 board_registry，不建外键；authenticated 不可删除
-create table if not exists public.user_custom_boards (
+create table if not exists public.user_tracked_boards (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
-  board_key text not null,              -- custom:<id> 或迁移过来的 custom:<旧 group_key>
-  name text not null,
-  member_board_keys text[] not null,    -- 成员系统板块 board_key 数组
+  source_board_key text not null,         -- 绑定的板块实例 board_registry.board_key
+  source_name text not null,              -- 实例名快照，用于展示和搜索
+  source_start_date date not null,        -- 启动日快照，板块展示用
+  source_grouped_date date not null,      -- 首次成组日快照，板块展示用
+  source_end_date date,                   -- 系统原板块结束日快照；null = 原板块仍在进行
+  name text not null,                     -- 展示名，默认等于 source_name
+  status text not null default 'active' check (status in ('active', 'ended')),
+  ended_at timestamptz,                   -- 结束跟踪时间；status='active' 时为 null
+  pinned_at timestamptz,                  -- 置顶时间；null 表示未置顶
+  is_mainline boolean not null default false, -- 是否用户指定的情绪周期主线
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  unique (user_id, board_key),
-  check (cardinality(member_board_keys) >= 2)
+  unique (user_id, source_board_key),
+  check ((status = 'ended') = (ended_at is not null))
 );
 
-create index if not exists idx_user_custom_boards_user
-  on public.user_custom_boards (user_id);
+create index if not exists idx_user_tracked_boards_list
+  on public.user_tracked_boards (user_id, status, pinned_at desc, created_at desc);
 
-alter table public.user_custom_boards enable row level security;
+create index if not exists idx_user_tracked_boards_source
+  on public.user_tracked_boards (source_board_key, status);
 
-drop policy if exists "user_custom_boards_select_own" on public.user_custom_boards;
-create policy "user_custom_boards_select_own" on public.user_custom_boards
-  for select using (auth.uid() = user_id);
-drop policy if exists "user_custom_boards_insert_own" on public.user_custom_boards;
-create policy "user_custom_boards_insert_own" on public.user_custom_boards
-  for insert with check (auth.uid() = user_id);
-drop policy if exists "user_custom_boards_update_own" on public.user_custom_boards;
-create policy "user_custom_boards_update_own" on public.user_custom_boards
-  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
--- 注意：不建 delete 策略、不授予 delete，保证自定义板块不可解除
+create unique index if not exists idx_user_tracked_boards_mainline
+  on public.user_tracked_boards (user_id)
+  where is_mainline;
 
-grant select, insert, update on public.user_custom_boards to authenticated;
-grant all on public.user_custom_boards to service_role;
-
--- 自定义板块自己的跟踪股票池（真实数据）：source = member（成员并集自动维护）| manual（手动额外添加）
-create table if not exists public.user_custom_board_stocks (
-  custom_board_id uuid not null references public.user_custom_boards(id) on delete cascade,
+create table if not exists public.user_tracked_board_stocks (
+  tracked_board_id uuid not null references public.user_tracked_boards(id) on delete cascade,
   thscode text not null,
   name text not null,
   ticker text not null default '',
-  joined_date text not null,
-  source text not null default 'member' check (source in ('member', 'manual')),
+  joined_date date not null,
+  source text not null check (source in ('auto', 'manual')),
+  status text not null default 'active' check (status in ('active', 'removed')),
+  removed_at timestamptz,                 -- status='removed' 时记录移除时间
+  history_start_date date,                -- 手动添加时：需要回补历史行情的起始日
+  history_backfilled_at timestamptz,      -- 手动添加时：历史行情已补齐时间；null 表示待补
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  primary key (custom_board_id, thscode)
+  primary key (tracked_board_id, thscode),
+  check ((status = 'removed') = (removed_at is not null))
 );
 
-create index if not exists idx_user_custom_board_stocks_board
-  on public.user_custom_board_stocks (custom_board_id);
+create index if not exists idx_user_tracked_board_stocks_active
+  on public.user_tracked_board_stocks (tracked_board_id)
+  where status = 'active';
 
-alter table public.user_custom_board_stocks enable row level security;
+create table if not exists public.user_tracked_board_marks (
+  tracked_board_id uuid not null references public.user_tracked_boards(id) on delete cascade,
+  thscode text not null,
+  mark text not null check (mark in ('总龙头','板块龙','卡位龙1','卡位龙2','卡位龙3')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (tracked_board_id, thscode)
+);
 
-drop policy if exists "user_custom_board_stocks_select_own" on public.user_custom_board_stocks;
-create policy "user_custom_board_stocks_select_own" on public.user_custom_board_stocks
+create table if not exists public.user_tracked_board_stages (
+  tracked_board_id uuid not null references public.user_tracked_boards(id) on delete cascade,
+  trade_date date not null,
+  stage text not null check (stage in ('启动','发酵','高潮','分歧','退潮','冰点')),
+  updated_at timestamptz not null default now(),
+  primary key (tracked_board_id, trade_date)
+);
+
+create table if not exists public.user_tracked_board_stock_order (
+  tracked_board_id uuid not null references public.user_tracked_boards(id) on delete cascade,
+  thscode text not null,
+  sort_index int not null,
+  updated_at timestamptz not null default now(),
+  primary key (tracked_board_id, thscode)
+);
+
+-- RLS：user_tracked_boards 只提供 select/insert/update（不提供 delete，保证跟踪板块不可删除）
+alter table public.user_tracked_boards enable row level security;
+
+drop policy if exists "user_tracked_boards_select_own" on public.user_tracked_boards;
+create policy "user_tracked_boards_select_own" on public.user_tracked_boards
+  for select using (auth.uid() = user_id);
+drop policy if exists "user_tracked_boards_insert_own" on public.user_tracked_boards;
+create policy "user_tracked_boards_insert_own" on public.user_tracked_boards
+  for insert with check (auth.uid() = user_id);
+drop policy if exists "user_tracked_boards_update_own" on public.user_tracked_boards;
+create policy "user_tracked_boards_update_own" on public.user_tracked_boards
+  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+grant select, insert, update on public.user_tracked_boards to authenticated;
+grant all on public.user_tracked_boards to service_role;
+
+-- 跟踪股票：通过父表归属限制 select/insert/update（同样不提供 delete）
+alter table public.user_tracked_board_stocks enable row level security;
+
+drop policy if exists "user_tracked_board_stocks_select_own" on public.user_tracked_board_stocks;
+create policy "user_tracked_board_stocks_select_own" on public.user_tracked_board_stocks
   for select using (
     exists (
-      select 1 from public.user_custom_boards b
-      where b.id = custom_board_id and b.user_id = auth.uid()
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
     )
   );
-drop policy if exists "user_custom_board_stocks_insert_own" on public.user_custom_board_stocks;
-create policy "user_custom_board_stocks_insert_own" on public.user_custom_board_stocks
+drop policy if exists "user_tracked_board_stocks_insert_own" on public.user_tracked_board_stocks;
+create policy "user_tracked_board_stocks_insert_own" on public.user_tracked_board_stocks
   for insert with check (
     exists (
-      select 1 from public.user_custom_boards b
-      where b.id = custom_board_id and b.user_id = auth.uid()
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
     )
   );
-drop policy if exists "user_custom_board_stocks_update_own" on public.user_custom_board_stocks;
-create policy "user_custom_board_stocks_update_own" on public.user_custom_board_stocks
+drop policy if exists "user_tracked_board_stocks_update_own" on public.user_tracked_board_stocks;
+create policy "user_tracked_board_stocks_update_own" on public.user_tracked_board_stocks
   for update using (
     exists (
-      select 1 from public.user_custom_boards b
-      where b.id = custom_board_id and b.user_id = auth.uid()
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
     )
   ) with check (
     exists (
-      select 1 from public.user_custom_boards b
-      where b.id = custom_board_id and b.user_id = auth.uid()
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
     )
   );
-drop policy if exists "user_custom_board_stocks_delete_own" on public.user_custom_board_stocks;
-create policy "user_custom_board_stocks_delete_own" on public.user_custom_board_stocks
+
+grant select, insert, update on public.user_tracked_board_stocks to authenticated;
+grant all on public.user_tracked_board_stocks to service_role;
+
+-- 用户标注三表：通过父表归属限制 select/insert/update/delete（允许清空标记、阶段、排序）
+alter table public.user_tracked_board_marks enable row level security;
+
+drop policy if exists "user_tracked_board_marks_select_own" on public.user_tracked_board_marks;
+create policy "user_tracked_board_marks_select_own" on public.user_tracked_board_marks
+  for select using (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+drop policy if exists "user_tracked_board_marks_insert_own" on public.user_tracked_board_marks;
+create policy "user_tracked_board_marks_insert_own" on public.user_tracked_board_marks
+  for insert with check (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+drop policy if exists "user_tracked_board_marks_update_own" on public.user_tracked_board_marks;
+create policy "user_tracked_board_marks_update_own" on public.user_tracked_board_marks
+  for update using (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  ) with check (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+drop policy if exists "user_tracked_board_marks_delete_own" on public.user_tracked_board_marks;
+create policy "user_tracked_board_marks_delete_own" on public.user_tracked_board_marks
   for delete using (
     exists (
-      select 1 from public.user_custom_boards b
-      where b.id = custom_board_id and b.user_id = auth.uid()
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
     )
   );
 
-grant select, insert, update, delete on public.user_custom_board_stocks to authenticated;
-grant all on public.user_custom_board_stocks to service_role;
+grant select, insert, update, delete on public.user_tracked_board_marks to authenticated;
+grant all on public.user_tracked_board_marks to service_role;
 
--- 成员变化时重建成员股票：只删 source='member'，保留 manual 行
-create or replace function public.rebuild_custom_board_stocks()
-returns trigger
+alter table public.user_tracked_board_stages enable row level security;
+
+drop policy if exists "user_tracked_board_stages_select_own" on public.user_tracked_board_stages;
+create policy "user_tracked_board_stages_select_own" on public.user_tracked_board_stages
+  for select using (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+drop policy if exists "user_tracked_board_stages_insert_own" on public.user_tracked_board_stages;
+create policy "user_tracked_board_stages_insert_own" on public.user_tracked_board_stages
+  for insert with check (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+drop policy if exists "user_tracked_board_stages_update_own" on public.user_tracked_board_stages;
+create policy "user_tracked_board_stages_update_own" on public.user_tracked_board_stages
+  for update using (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  ) with check (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+drop policy if exists "user_tracked_board_stages_delete_own" on public.user_tracked_board_stages;
+create policy "user_tracked_board_stages_delete_own" on public.user_tracked_board_stages
+  for delete using (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+
+grant select, insert, update, delete on public.user_tracked_board_stages to authenticated;
+grant all on public.user_tracked_board_stages to service_role;
+
+alter table public.user_tracked_board_stock_order enable row level security;
+
+drop policy if exists "user_tracked_board_stock_order_select_own" on public.user_tracked_board_stock_order;
+create policy "user_tracked_board_stock_order_select_own" on public.user_tracked_board_stock_order
+  for select using (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+drop policy if exists "user_tracked_board_stock_order_insert_own" on public.user_tracked_board_stock_order;
+create policy "user_tracked_board_stock_order_insert_own" on public.user_tracked_board_stock_order
+  for insert with check (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+drop policy if exists "user_tracked_board_stock_order_update_own" on public.user_tracked_board_stock_order;
+create policy "user_tracked_board_stock_order_update_own" on public.user_tracked_board_stock_order
+  for update using (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  ) with check (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+drop policy if exists "user_tracked_board_stock_order_delete_own" on public.user_tracked_board_stock_order;
+create policy "user_tracked_board_stock_order_delete_own" on public.user_tracked_board_stock_order
+  for delete using (
+    exists (
+      select 1 from public.user_tracked_boards b
+      where b.id = tracked_board_id and b.user_id = auth.uid()
+    )
+  );
+
+grant select, insert, update, delete on public.user_tracked_board_stock_order to authenticated;
+grant all on public.user_tracked_board_stock_order to service_role;
+
+-- ----------------------------------------------------------------------------
+-- 用户操作 RPC（security invoker，依赖 RLS；只授权 authenticated）
+-- ----------------------------------------------------------------------------
+
+-- 跟踪一个系统板块实例：创建跟踪板块并复制当前成员；已存在则返回原记录（不自动恢复 ended）
+create or replace function public.track_board(
+  p_source_board_key text,
+  p_name text default null
+)
+returns public.user_tracked_boards
 language plpgsql
-security definer
+security invoker
 set search_path = public
 as $$
+declare
+  v_uid uuid := auth.uid();
+  v_source_name text;
+  v_start_date date;
+  v_grouped_date date;
+  v_end_date date;
+  v_board public.user_tracked_boards;
 begin
-  delete from public.user_custom_board_stocks
-  where custom_board_id = new.id and source = 'member';
+  if v_uid is null then raise exception 'unauthorized'; end if;
 
-  insert into public.user_custom_board_stocks
-    (custom_board_id, thscode, name, ticker, joined_date, source)
-  select new.id, s.thscode, s.name, s.ticker, s.joined_date, 'member'
-  from (
-    select distinct on (bs.thscode) bs.thscode, bs.name, bs.ticker, bs.joined_date
+  select r.name,
+         coalesce(nullif(r.start_date, '')::date, current_date),
+         coalesce(
+           nullif((r.grouped_dates)[1], '')::date,
+           nullif(r.start_date, '')::date,
+           current_date
+         ),
+         nullif(r.end_date, '')::date
+    into v_source_name, v_start_date, v_grouped_date, v_end_date
+  from public.board_registry r
+  where r.board_key = p_source_board_key;
+
+  if not found then
+    raise exception '系统板块不存在：%', p_source_board_key;
+  end if;
+
+  insert into public.user_tracked_boards
+    (user_id, source_board_key, source_name, source_start_date, source_grouped_date, source_end_date, name)
+  values
+    (v_uid, p_source_board_key, v_source_name, v_start_date, v_grouped_date, v_end_date,
+     coalesce(nullif(btrim(p_name), ''), v_source_name))
+  on conflict (user_id, source_board_key) do nothing
+  returning * into v_board;
+
+  if v_board.id is null then
+    select * into v_board
+    from public.user_tracked_boards
+    where user_id = v_uid and source_board_key = p_source_board_key;
+  end if;
+
+  if v_board.id is null then
+    raise exception '创建跟踪板块失败';
+  end if;
+
+  -- 新建成功或原记录仍在跟踪中：复制该实例当前全部成员（已结束记录不复制、不恢复）
+  if v_board.status = 'active' then
+    insert into public.user_tracked_board_stocks
+      (tracked_board_id, thscode, name, ticker, joined_date, source, status)
+    select v_board.id,
+           bs.thscode,
+           bs.name,
+           coalesce(bs.ticker, ''),
+           coalesce(nullif(bs.joined_date, '')::date, v_board.source_start_date),
+           'auto',
+           'active'
     from public.board_stocks bs
-    where bs.board_key = any(new.member_board_keys)
-    order by bs.thscode asc, bs.joined_date asc
-  ) s
-  where not exists (
-    select 1 from public.user_custom_board_stocks m
-    where m.custom_board_id = new.id and m.thscode = s.thscode
-  );
-  return new;
+    where bs.board_key = p_source_board_key
+    on conflict (tracked_board_id, thscode) do nothing;
+  end if;
+
+  return v_board;
 end;
 $$;
 
-drop trigger if exists trg_rebuild_custom_board_stocks on public.user_custom_boards;
-create trigger trg_rebuild_custom_board_stocks
-  after insert or update of member_board_keys on public.user_custom_boards
-  for each row execute function public.rebuild_custom_board_stocks();
+revoke all on function public.track_board(text, text) from public;
+grant execute on function public.track_board(text, text) to authenticated;
 
--- 盘后任务每日全量重建所有自定义板块的成员股票（保留 manual 行）
-create or replace function public.sync_all_custom_board_member_stocks()
+-- 恢复跟踪：ended → active，并补复制系统当前成员（不重新激活 removed 行）
+create or replace function public.restore_tracked_board(p_board_id uuid)
+returns public.user_tracked_boards
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_board public.user_tracked_boards;
+begin
+  if v_uid is null then raise exception 'unauthorized'; end if;
+
+  update public.user_tracked_boards
+  set status = 'active',
+      ended_at = null,
+      updated_at = now()
+  where id = p_board_id and user_id = v_uid
+  returning * into v_board;
+
+  if v_board.id is null then
+    raise exception '跟踪板块不存在';
+  end if;
+
+  insert into public.user_tracked_board_stocks
+    (tracked_board_id, thscode, name, ticker, joined_date, source, status)
+  select v_board.id,
+         bs.thscode,
+         bs.name,
+         coalesce(bs.ticker, ''),
+         coalesce(nullif(bs.joined_date, '')::date, v_board.source_start_date),
+         'auto',
+         'active'
+  from public.board_stocks bs
+  where bs.board_key = v_board.source_board_key
+  on conflict (tracked_board_id, thscode) do nothing;
+
+  return v_board;
+end;
+$$;
+
+revoke all on function public.restore_tracked_board(uuid) from public;
+grant execute on function public.restore_tracked_board(uuid) to authenticated;
+
+-- 手动添加股票：不存在则插入 manual/active；已移除则改为 manual/active 并重置历史回补；已在跟踪报错
+create or replace function public.add_tracked_board_stock(
+  p_board_id uuid,
+  p_thscode text,
+  p_name text,
+  p_ticker text
+)
+returns public.user_tracked_board_stocks
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_board public.user_tracked_boards;
+  v_stock public.user_tracked_board_stocks;
+  v_code text := btrim(coalesce(p_thscode, ''));
+  v_name text;
+  v_ticker text;
+begin
+  if v_uid is null then raise exception 'unauthorized'; end if;
+  if v_code = '' then raise exception '股票代码不能为空'; end if;
+
+  select * into v_board
+  from public.user_tracked_boards
+  where id = p_board_id and user_id = v_uid
+  for update;
+  if v_board.id is null then raise exception '跟踪板块不存在'; end if;
+  if v_board.status <> 'active' then raise exception '已结束跟踪的板块不可调整股票'; end if;
+
+  v_name := coalesce(nullif(btrim(p_name), ''), v_code);
+  v_ticker := coalesce(nullif(btrim(p_ticker), ''), split_part(v_code, '.', 1));
+
+  select * into v_stock
+  from public.user_tracked_board_stocks
+  where tracked_board_id = p_board_id and thscode = v_code
+  for update;
+
+  if v_stock.tracked_board_id is not null then
+    if v_stock.status = 'active' then
+      raise exception '股票已在跟踪中';
+    end if;
+    update public.user_tracked_board_stocks
+    set source = 'manual',
+        status = 'active',
+        removed_at = null,
+        name = v_name,
+        ticker = v_ticker,
+        joined_date = v_board.source_start_date,
+        history_start_date = null,
+        history_backfilled_at = null,
+        updated_at = now()
+    where tracked_board_id = p_board_id and thscode = v_code
+    returning * into v_stock;
+    return v_stock;
+  end if;
+
+  insert into public.user_tracked_board_stocks
+    (tracked_board_id, thscode, name, ticker, joined_date, source, status)
+  values
+    (p_board_id, v_code, v_name, v_ticker, v_board.source_start_date, 'manual', 'active')
+  returning * into v_stock;
+
+  return v_stock;
+end;
+$$;
+
+revoke all on function public.add_tracked_board_stock(uuid, text, text, text) from public;
+grant execute on function public.add_tracked_board_stock(uuid, text, text, text) to authenticated;
+
+-- 移除股票：status → removed，保留原来源与名称等信息
+create or replace function public.remove_tracked_board_stock(
+  p_board_id uuid,
+  p_thscode text
+)
+returns public.user_tracked_board_stocks
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_board public.user_tracked_boards;
+  v_stock public.user_tracked_board_stocks;
+begin
+  if v_uid is null then raise exception 'unauthorized'; end if;
+
+  select * into v_board
+  from public.user_tracked_boards
+  where id = p_board_id and user_id = v_uid
+  for update;
+  if v_board.id is null then raise exception '跟踪板块不存在'; end if;
+  if v_board.status <> 'active' then raise exception '已结束跟踪的板块不可调整股票'; end if;
+
+  update public.user_tracked_board_stocks
+  set status = 'removed',
+      removed_at = coalesce(removed_at, now()),
+      updated_at = now()
+  where tracked_board_id = p_board_id and thscode = p_thscode
+  returning * into v_stock;
+
+  if v_stock.tracked_board_id is null then
+    raise exception '股票不在跟踪列表中';
+  end if;
+  return v_stock;
+end;
+$$;
+
+revoke all on function public.remove_tracked_board_stock(uuid, text) from public;
+grant execute on function public.remove_tracked_board_stock(uuid, text) to authenticated;
+
+-- 恢复股票：removed → active，保持原 source 不变
+create or replace function public.restore_tracked_board_stock(
+  p_board_id uuid,
+  p_thscode text
+)
+returns public.user_tracked_board_stocks
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_board public.user_tracked_boards;
+  v_stock public.user_tracked_board_stocks;
+begin
+  if v_uid is null then raise exception 'unauthorized'; end if;
+
+  select * into v_board
+  from public.user_tracked_boards
+  where id = p_board_id and user_id = v_uid
+  for update;
+  if v_board.id is null then raise exception '跟踪板块不存在'; end if;
+  if v_board.status <> 'active' then raise exception '已结束跟踪的板块不可调整股票'; end if;
+
+  update public.user_tracked_board_stocks
+  set status = 'active',
+      removed_at = null,
+      updated_at = now()
+  where tracked_board_id = p_board_id and thscode = p_thscode
+  returning * into v_stock;
+
+  if v_stock.tracked_board_id is null then
+    raise exception '股票不在跟踪列表中';
+  end if;
+  return v_stock;
+end;
+$$;
+
+revoke all on function public.restore_tracked_board_stock(uuid, text) from public;
+grant execute on function public.restore_tracked_board_stock(uuid, text) to authenticated;
+
+-- 结束跟踪：只改状态，不删除任何数据；同时清除主线
+create or replace function public.end_tracked_board(p_board_id uuid)
+returns public.user_tracked_boards
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_board public.user_tracked_boards;
+begin
+  if v_uid is null then raise exception 'unauthorized'; end if;
+
+  update public.user_tracked_boards
+  set status = 'ended',
+      ended_at = coalesce(ended_at, now()),
+      is_mainline = false,
+      updated_at = now()
+  where id = p_board_id and user_id = v_uid
+  returning * into v_board;
+
+  if v_board.id is null then
+    raise exception '跟踪板块不存在';
+  end if;
+  return v_board;
+end;
+$$;
+
+revoke all on function public.end_tracked_board(uuid) from public;
+grant execute on function public.end_tracked_board(uuid) to authenticated;
+
+-- 重命名跟踪板块：只改展示名，不改 source 快照
+create or replace function public.rename_tracked_board(
+  p_board_id uuid,
+  p_name text
+)
+returns public.user_tracked_boards
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_board public.user_tracked_boards;
+begin
+  if v_uid is null then raise exception 'unauthorized'; end if;
+
+  update public.user_tracked_boards
+  set name = coalesce(nullif(btrim(p_name), ''), name),
+      updated_at = now()
+  where id = p_board_id and user_id = v_uid
+  returning * into v_board;
+
+  if v_board.id is null then
+    raise exception '跟踪板块不存在';
+  end if;
+  return v_board;
+end;
+$$;
+
+revoke all on function public.rename_tracked_board(uuid, text) from public;
+grant execute on function public.rename_tracked_board(uuid, text) to authenticated;
+
+-- 置顶 / 取消置顶
+create or replace function public.pin_tracked_board(
+  p_board_id uuid,
+  p_pinned boolean
+)
+returns public.user_tracked_boards
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_board public.user_tracked_boards;
+begin
+  if v_uid is null then raise exception 'unauthorized'; end if;
+
+  update public.user_tracked_boards
+  set pinned_at = case when p_pinned then coalesce(pinned_at, now()) else null end,
+      updated_at = now()
+  where id = p_board_id and user_id = v_uid
+  returning * into v_board;
+
+  if v_board.id is null then
+    raise exception '跟踪板块不存在';
+  end if;
+  return v_board;
+end;
+$$;
+
+revoke all on function public.pin_tracked_board(uuid, boolean) from public;
+grant execute on function public.pin_tracked_board(uuid, boolean) to authenticated;
+
+-- 指定主线：只允许 active 板块；传 null 恢复自动认定
+create or replace function public.set_mainline_tracked_board(p_board_id uuid)
+returns void
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+begin
+  if v_uid is null then raise exception 'unauthorized'; end if;
+
+  if p_board_id is null then
+    update public.user_tracked_boards
+    set is_mainline = false, updated_at = now()
+    where user_id = v_uid and is_mainline = true;
+    return;
+  end if;
+
+  if not exists (
+    select 1 from public.user_tracked_boards
+    where id = p_board_id and user_id = v_uid and status = 'active'
+  ) then
+    raise exception '只能将未结束跟踪的板块设为主线';
+  end if;
+
+  update public.user_tracked_boards
+  set is_mainline = false, updated_at = now()
+  where user_id = v_uid and is_mainline = true and id <> p_board_id;
+
+  update public.user_tracked_boards
+  set is_mainline = true, updated_at = now()
+  where id = p_board_id and user_id = v_uid;
+end;
+$$;
+
+revoke all on function public.set_mainline_tracked_board(uuid) from public;
+grant execute on function public.set_mainline_tracked_board(uuid) to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 盘后任务函数（service_role）：同步系统新增成员到用户跟踪股票表 + 同步原板块结束快照
+-- ----------------------------------------------------------------------------
+
+create or replace function public.sync_all_tracked_board_stocks()
 returns void
 language plpgsql
 security definer
 set search_path = public
 as $$
 begin
-  delete from public.user_custom_board_stocks where source = 'member';
-  insert into public.user_custom_board_stocks
-    (custom_board_id, thscode, name, ticker, joined_date, source, updated_at)
-  select b.id, s.thscode, s.name, s.ticker, s.joined_date, 'member', now()
-  from public.user_custom_boards b
-  cross join lateral (
-    select distinct on (bs.thscode) bs.thscode, bs.name, bs.ticker, bs.joined_date
-    from public.board_stocks bs
-    where bs.board_key = any(b.member_board_keys)
-    order by bs.thscode asc, bs.joined_date asc
-  ) s
-  where not exists (
-    select 1 from public.user_custom_board_stocks m
-    where m.custom_board_id = b.id and m.thscode = s.thscode and m.source = 'manual'
-  )
-  on conflict (custom_board_id, thscode) do nothing;
-end;
-$$;
+  -- 只遍历未结束跟踪的板块；按 source_board_key 精确匹配，不匹配同名新实例
+  insert into public.user_tracked_board_stocks
+    (tracked_board_id, thscode, name, ticker, joined_date, source, status)
+  select b.id,
+         bs.thscode,
+         bs.name,
+         coalesce(bs.ticker, ''),
+         coalesce(nullif(bs.joined_date, '')::date, b.source_start_date),
+         'auto',
+         'active'
+  from public.user_tracked_boards b
+  join public.board_stocks bs on bs.board_key = b.source_board_key
+  where b.status = 'active'
+  on conflict (tracked_board_id, thscode) do nothing;
 
-revoke all on function public.sync_all_custom_board_member_stocks() from public;
-grant execute on function public.sync_all_custom_board_member_stocks() to service_role;
-
--- 原子升级：临时合并 → 自定义板块（插入定义 + 触发器建股票池 + 删除临时合并行）
-create or replace function public.promote_merge_to_custom_board(
-  p_group_key text,
-  p_id uuid,
-  p_name text
-)
-returns public.user_custom_boards
-language plpgsql
-security invoker
-set search_path = public
-as $$
-declare
-  v_uid uuid := auth.uid();
-  v_members text[];
-  v_fallback text;
-  v_name text;
-  v_board public.user_custom_boards;
-begin
-  if v_uid is null then raise exception 'unauthorized'; end if;
-  select array_agg(distinct k order by k) into v_members
-  from public.user_board_merges m, unnest(m.board_keys) k
-  where m.user_id = v_uid and m.group_key = p_group_key;
-  if v_members is null or array_length(v_members, 1) < 2 then
-    raise exception '合并组不存在或成员不足 2 个';
-  end if;
-  select r.name into v_fallback
-  from public.board_registry r
-  where r.board_key = any(v_members)
-  order by r.start_date asc
-  limit 1;
-  v_name := coalesce(nullif(btrim(p_name), ''), v_fallback, v_members[1]);
-  insert into public.user_custom_boards
-    (id, user_id, board_key, name, member_board_keys)
-  values (p_id, v_uid, 'custom:' || p_id::text, v_name, v_members)
-  returning * into v_board;
-  delete from public.user_board_merges
-  where user_id = v_uid and group_key = p_group_key;
-  return v_board;
-end;
-$$;
-
-revoke all on function public.promote_merge_to_custom_board(text, uuid, text) from public;
-grant execute on function public.promote_merge_to_custom_board(text, uuid, text) to authenticated;
-
--- 保存自定义板块：名称 + 成员 + 手动股票集合（单事务）
-create or replace function public.save_custom_board(
-  p_id uuid,
-  p_name text,
-  p_member_board_keys text[],
-  p_manual_stocks jsonb default '[]'::jsonb
-)
-returns public.user_custom_boards
-language plpgsql
-security invoker
-set search_path = public
-as $$
-declare
-  v_uid uuid := auth.uid();
-  v_members text[];
-  v_fallback text;
-  v_name text;
-  v_board public.user_custom_boards;
-begin
-  if v_uid is null then raise exception 'unauthorized'; end if;
-  if not exists (
-    select 1 from public.user_custom_boards b
-    where b.id = p_id and b.user_id = v_uid
-  ) then
-    raise exception '自定义板块不存在';
-  end if;
-  select array_agg(distinct k order by k) into v_members
-  from unnest(p_member_board_keys) k
-  where exists (select 1 from public.board_registry r where r.board_key = k);
-  if coalesce(array_length(v_members, 1), 0) < 2 then
-    raise exception '至少需要 2 个成员板块';
-  end if;
-  select r.name into v_fallback
-  from public.board_registry r
-  where r.board_key = any(v_members)
-  order by r.start_date asc
-  limit 1;
-  v_name := coalesce(nullif(btrim(p_name), ''), v_fallback, v_members[1]);
-
-  -- 先替换手动股票，再更新成员触发成员股票重建（保留 manual 行）
-  delete from public.user_custom_board_stocks
-  where custom_board_id = p_id and source = 'manual';
-  insert into public.user_custom_board_stocks
-    (custom_board_id, thscode, name, ticker, joined_date, source, updated_at)
-  select p_id,
-         item.thscode,
-         coalesce(nullif(item.name, ''), item.thscode),
-         coalesce(nullif(item.ticker, ''), split_part(item.thscode, '.', 1)),
-         coalesce(
-           nullif(item.joined_date, ''),
-           nullif(item."joinedDate", ''),
-           current_date::text
-         ),
-         'manual',
-         now()
-  from jsonb_to_recordset(coalesce(p_manual_stocks, '[]'::jsonb)) as item(
-    thscode text,
-    name text,
-    ticker text,
-    "joinedDate" text,
-    joined_date text
-  )
-  where coalesce(item.thscode, '') <> ''
-  on conflict (custom_board_id, thscode) do nothing;
-
-  update public.user_custom_boards
-  set name = v_name,
-      member_board_keys = v_members,
+  -- 原板块结束日快照同步（含已结束跟踪的板块，用于「原板块已结束」展示）
+  update public.user_tracked_boards b
+  set source_end_date = nullif(r.end_date, '')::date,
       updated_at = now()
-  where id = p_id and user_id = v_uid
-  returning * into v_board;
-  return v_board;
+  from public.board_registry r
+  where r.board_key = b.source_board_key
+    and b.source_end_date is distinct from nullif(r.end_date, '')::date;
 end;
 $$;
 
-revoke all on function public.save_custom_board(uuid, text, text[], jsonb) from public;
-grant execute on function public.save_custom_board(uuid, text, text[], jsonb) to authenticated;
-
--- 恢复临时合并自身的删除策略（永久行已迁移到 user_custom_boards）
-drop policy if exists "user_board_merges_delete_own" on public.user_board_merges;
-create policy "user_board_merges_delete_own" on public.user_board_merges
-  for delete using (auth.uid() = user_id);
-
--- 旧永久合并数据迁移：user_board_merges.is_permanent=true → user_custom_boards
--- 触发器自动按成员 board_stocks 回填 source='member' 股票池；随后清理旧列
-do $$
-begin
-  if exists (
-    select 1 from information_schema.columns
-    where table_schema = 'public'
-      and table_name = 'user_board_merges'
-      and column_name = 'is_permanent'
-  ) then
-    insert into public.user_custom_boards
-      (user_id, board_key, name, member_board_keys, created_at, updated_at)
-    select m.user_id,
-           'custom:' || m.group_key,
-           m.name,
-           array(select distinct unnest(m.board_keys)),
-           m.created_at,
-           m.updated_at
-    from public.user_board_merges m
-    where m.is_permanent = true
-      and m.board_keys is not null
-      and cardinality(m.board_keys) >= 2
-    on conflict (user_id, board_key) do nothing;
-
-    delete from public.user_board_merges where is_permanent = true;
-    alter table public.user_board_merges drop column if exists is_permanent;
-  end if;
-end;
-$$;
-
--- 辨识度标记类型调整：总龙头 / 板块龙 / 卡位龙1 / 卡位龙2 / 卡位龙3；'无' 为用户手动取消标签的占位值
--- 旧值折算：龙头 → 板块龙，卡位 → 卡位龙1，其他 → 删除
-update public.board_auto_marks set mark = '板块龙' where mark = '龙头';
-update public.board_auto_marks set mark = '卡位龙1' where mark = '卡位';
-delete from public.board_auto_marks where mark = '其他';
-update public.board_user_marks set mark = '板块龙' where mark = '龙头';
-update public.board_user_marks set mark = '卡位龙1' where mark = '卡位';
-delete from public.board_user_marks where mark = '其他';
-
-alter table public.board_auto_marks drop constraint if exists board_auto_marks_mark_check;
-alter table public.board_auto_marks
-  add constraint board_auto_marks_mark_check
-  check (mark in ('总龙头','板块龙','卡位龙1','卡位龙2','卡位龙3','无'));
-alter table public.board_user_marks drop constraint if exists board_user_marks_mark_check;
-alter table public.board_user_marks
-  add constraint board_user_marks_mark_check
-  check (mark in ('总龙头','板块龙','卡位龙1','卡位龙2','卡位龙3','无'));
-
--- 用户级板块内股票自定义排序：只影响本人视图（左栏股票行顺序与右侧数据行对齐）
--- 不建到 board_registry 的外键：合并/自定义板块使用虚拟 key（merge: / custom:）
-create table if not exists public.board_user_stock_order (
-  user_id uuid not null references auth.users(id) on delete cascade,
-  board_key text not null,
-  thscode text not null,
-  sort_index int not null,
-  updated_at timestamptz not null default now(),
-  primary key (user_id, board_key, thscode)
-);
-
-alter table public.board_user_stock_order enable row level security;
-
-drop policy if exists "board_user_stock_order_select_own" on public.board_user_stock_order;
-create policy "board_user_stock_order_select_own" on public.board_user_stock_order
-  for select using (auth.uid() = user_id);
-drop policy if exists "board_user_stock_order_insert_own" on public.board_user_stock_order;
-create policy "board_user_stock_order_insert_own" on public.board_user_stock_order
-  for insert with check (auth.uid() = user_id);
-drop policy if exists "board_user_stock_order_update_own" on public.board_user_stock_order;
-create policy "board_user_stock_order_update_own" on public.board_user_stock_order
-  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
-drop policy if exists "board_user_stock_order_delete_own" on public.board_user_stock_order;
-create policy "board_user_stock_order_delete_own" on public.board_user_stock_order
-  for delete using (auth.uid() = user_id);
-
-grant select, insert, update, delete on public.board_user_stock_order to authenticated;
-grant all on public.board_user_stock_order to service_role;
-
--- 用户级短线情绪周期主线板块指定：只影响本人顶部情绪周期锚点，按用户隔离
--- 不建到 board_registry 的外键，与 board_user_favorites 保持一致；无记录 = 自动认定（生命周期最长）
-create table if not exists public.user_mainline_board (
-  user_id uuid primary key references auth.users(id) on delete cascade,
-  board_key text not null,
-  updated_at timestamptz not null default now()
-);
-
-alter table public.user_mainline_board enable row level security;
-
-drop policy if exists "user_mainline_board_select_own" on public.user_mainline_board;
-create policy "user_mainline_board_select_own" on public.user_mainline_board
-  for select using (auth.uid() = user_id);
-drop policy if exists "user_mainline_board_insert_own" on public.user_mainline_board;
-create policy "user_mainline_board_insert_own" on public.user_mainline_board
-  for insert with check (auth.uid() = user_id);
-drop policy if exists "user_mainline_board_update_own" on public.user_mainline_board;
-create policy "user_mainline_board_update_own" on public.user_mainline_board
-  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
-drop policy if exists "user_mainline_board_delete_own" on public.user_mainline_board;
-create policy "user_mainline_board_delete_own" on public.user_mainline_board
-  for delete using (auth.uid() = user_id);
-
-grant select, insert, update, delete on public.user_mainline_board to authenticated;
-grant all on public.user_mainline_board to service_role;
-
--- 用户手填板块周期阶段：每个用户每个板块每个交易日一条记录（按用户隔离）
--- 不建到 board_registry 的外键（支持合并/自定义虚拟板块 key）；无记录 = 该日未填写
-create table if not exists public.board_user_cycle_stages (
-  user_id uuid not null references auth.users(id) on delete cascade,
-  board_key text not null,
-  trade_date text not null,
-  stage text not null check (stage in ('启动', '发酵', '高潮', '分歧', '退潮', '冰点')),
-  updated_at timestamptz not null default now(),
-  primary key (user_id, board_key, trade_date)
-);
-
-alter table public.board_user_cycle_stages enable row level security;
-
-drop policy if exists "board_user_cycle_stages_select_own" on public.board_user_cycle_stages;
-create policy "board_user_cycle_stages_select_own" on public.board_user_cycle_stages
-  for select using (auth.uid() = user_id);
-drop policy if exists "board_user_cycle_stages_insert_own" on public.board_user_cycle_stages;
-create policy "board_user_cycle_stages_insert_own" on public.board_user_cycle_stages
-  for insert with check (auth.uid() = user_id);
-drop policy if exists "board_user_cycle_stages_update_own" on public.board_user_cycle_stages;
-create policy "board_user_cycle_stages_update_own" on public.board_user_cycle_stages
-  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
-drop policy if exists "board_user_cycle_stages_delete_own" on public.board_user_cycle_stages;
-create policy "board_user_cycle_stages_delete_own" on public.board_user_cycle_stages
-  for delete using (auth.uid() = user_id);
-
-grant select, insert, update, delete on public.board_user_cycle_stages to authenticated;
-grant all on public.board_user_cycle_stages to service_role;
+revoke all on function public.sync_all_tracked_board_stocks() from public;
+grant execute on function public.sync_all_tracked_board_stocks() to service_role;

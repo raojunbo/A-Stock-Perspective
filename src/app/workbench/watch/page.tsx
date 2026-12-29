@@ -1,6 +1,6 @@
 import { WatchAssistant } from "@/components/watch/WatchAssistant";
 import { buildSnapshotFromBoardData } from "@/lib/board-snapshot";
-import { loadBoardPageData } from "@/lib/boards/queries";
+import { loadGlobalBoardData } from "@/lib/boards/queries";
 import { DEFAULT_TIME_RANGE_ID, filterTradingDays } from "@/lib/date-range";
 import { buildEchelonGrid } from "@/lib/echelon";
 import {
@@ -14,7 +14,7 @@ import { buildWatchOptions } from "@/lib/watch/watch";
 export const dynamic = "force-dynamic";
 
 export default async function WatchPage() {
-  const boardData = await loadBoardPageData();
+  const boardData = await loadGlobalBoardData();
   const snapshot = buildSnapshotFromBoardData({
     registry: boardData.registry,
     boardStocks: boardData.boardStocks,

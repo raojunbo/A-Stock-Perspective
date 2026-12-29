@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  CLEARED_RECOGNITION_MARK,
   RECOGNITION_VALUES,
   THEME_STAGES,
   normalizeRecognition,
@@ -14,13 +13,7 @@ import {
   type ThemeStageLabel,
 } from "@/lib/types";
 import { cellColorClass, type CellColorClass } from "@/lib/echelon";
-import {
-  isCustomBoardKey,
-  isMergeBoardKey,
-  isVirtualBoardKey,
-  mergeGroupKeyOf,
-  type BoardMergeGroup,
-} from "@/lib/board-merge";
+import type { TrackedBoardRowInfo } from "@/lib/tracked-boards";
 import { LIMIT_UP_STYLE_DESCRIPTIONS } from "@/lib/limit-up-style";
 import { buildPowerChart } from "@/lib/power-chart";
 import type { ThemeLifecycle } from "@/lib/theme-lifecycle";
@@ -257,7 +250,7 @@ function DataRow({
   days: EchelonGridData["days"];
   selected?: boolean;
   onSelect?: (row: GridRow) => void;
-  onContextMenu: (
+  onContextMenu?: (
     row: GridRow,
     el: HTMLElement,
     point?: { x: number; y: number }
@@ -270,6 +263,7 @@ function DataRow({
       }`}
       onClick={() => onSelect?.(row)}
       onContextMenu={(event) => {
+        if (!onContextMenu) return;
         event.preventDefault();
         onContextMenu(row, event.currentTarget, {
           x: event.clientX,
@@ -300,39 +294,24 @@ function DataRow({
   );
 }
 
-/**
- * 是否特别关注：普通板块看自身；合并板块（merge: 开头的虚拟 key）的任一成员被关注即算关注。
- * 关注记录只保存真实板块 key，调整合并成员后置顶仍然有效。
- */
-function isFollowedBoard(
-  key: string,
-  followed: Set<string>,
-  mergeByGroupKey: Map<string, BoardMergeGroup>
-): boolean {
-  if (followed.has(key)) return true;
-  if (!isMergeBoardKey(key)) return false;
-  const members = mergeByGroupKey.get(mergeGroupKeyOf(key))?.boardKeys ?? [];
-  return members.some((member) => followed.has(member));
-}
-
 type Props = {
   data: EchelonGridData;
   themeLifecycles?: ThemeLifecycle[];
+  /** 页面模式：板块发现（只读）| 我的跟踪（个人工作台） */
+  mode?: "discover" | "tracked";
+  /** 是否启用个人能力（标记/阶段/排序/置顶）；板块发现页传 false */
+  personalEnabled?: boolean;
   /** 过滤维度：全部 / 有辨识度标记 */
   filter?: "all" | "recognition";
   /** 融合产物：板块汇总（今日涨停家数 / 指标 tooltip） */
   boardMeta?: Record<string, BoardMetaSummary>;
   /** 是否在表格上方展示周期演变图 */
   showPower?: boolean;
-  /** 生效标记（手动 > 自动），key = `${boardKey}|${thscode}` */
+  /** 个人手动辨识度标记，key = `${boardKey}|${thscode}` */
   initialMarks?: Record<string, Recognition>;
-  /** 系统自动标记（用于区分来源与恢复自动） */
-  autoMarks?: Record<string, Recognition>;
   /** 当前登录用户 id；无用户时降级为本地 localStorage */
   marksUserId?: string | null;
-  /** 板块分组展示适配组：临时合并组（merge:）+ 自定义板块展示适配组（custom:），用于标注来源 */
-  merges?: BoardMergeGroup[];
-  /** 当前用户特别关注的板块 key（用于列表置顶）；无用户时降级为本地 localStorage */
+  /** 当前用户置顶的跟踪板块 key；无用户时降级为本地 localStorage */
   initialFavorites?: string[];
   /** 当前用户板块内股票自定义顺序（boardKey -> thscode 数组）；无用户时降级为本地 localStorage */
   initialStockOrder?: Record<string, string[]>;
@@ -340,37 +319,75 @@ type Props = {
   initialStages?: Record<string, Record<string, ThemeStageLabel>>;
   /** 每日行情（stock_daily_prices）：个股日 K 图表数据源 */
   stockPricesByDay?: Record<string, Record<string, StockDailyPrice>>;
-  /** 键盘 ↑↓ 切换股票是否可用（合并弹窗打开等场景禁用） */
+  /** 键盘 ↑↓ 切换股票是否可用（弹窗打开等场景禁用） */
   keyboardEnabled?: boolean;
+  /** 已加入过跟踪的 source_board_key（板块发现页用） */
+  trackedSourceBoardKeys?: string[];
+  /** 板块发现：点击「跟踪」 */
+  onTrackBoard?: (sourceBoardKey: string) => void;
+  /** 板块发现：点击「已跟踪」跳转到对应跟踪板块 */
+  onOpenTrackedBoard?: (sourceBoardKey: string) => void;
+  /** 我的跟踪：打开「调整股票」 */
+  onManageStocks?: (boardKey: string) => void;
+  /** 我的跟踪：结束跟踪 */
+  onEndBoard?: (boardKey: string) => void;
+  /** 我的跟踪：恢复跟踪 */
+  onRestoreBoard?: (boardKey: string) => void;
+  /** 我的跟踪：置顶 / 取消置顶 */
+  onTogglePinBoard?: (boardKey: string, pinned: boolean) => void;
+  /** 我的跟踪：没有生效股票的板块（渲染板块头 + 空占位） */
+  emptyBoardKeys?: string[];
+  /** 我的跟踪：左侧板块行展示信息 */
+  trackedBoardInfo?: Record<string, TrackedBoardRowInfo>;
+  /** 我的跟踪：手动股票行 key（`${boardKey}|${thscode}`），用于显示轻量「手动」标签 */
+  manualStockKeys?: string[];
+  /** 进入页面时聚焦的板块 key（从板块发现跳转） */
+  focusBoardKey?: string;
 };
 
 export function EchelonGrid({
   data,
   themeLifecycles = [],
+  mode = "tracked",
+  personalEnabled = true,
   filter = "all",
   boardMeta,
   showPower = false,
   initialMarks,
-  autoMarks,
   marksUserId,
-  merges,
   initialFavorites,
   initialStockOrder,
   initialStages,
   stockPricesByDay,
   keyboardEnabled = true,
+  trackedSourceBoardKeys,
+  onTrackBoard,
+  onOpenTrackedBoard,
+  onManageStocks,
+  onEndBoard,
+  onRestoreBoard,
+  onTogglePinBoard,
+  emptyBoardKeys,
+  trackedBoardInfo,
+  manualStockKeys,
+  focusBoardKey,
 }: Props) {
   const { days, rows } = data;
+  const isDiscover = mode === "discover";
+  const personalOn = personalEnabled && !isDiscover;
+  const trackedSourceSet = useMemo(
+    () => new Set(trackedSourceBoardKeys ?? []),
+    [trackedSourceBoardKeys]
+  );
+  const manualSet = useMemo(() => new Set(manualStockKeys ?? []), [manualStockKeys]);
+  const newGroupedDates = useMemo(
+    () => new Set(days.slice(-2).map((day) => day.date)),
+    [days]
+  );
   const [stockOrder, setStockOrder] = useState<Record<string, string[]>>(() => ({
     ...(initialStockOrder ?? {}),
   }));
   const stockOrderRef = useRef(stockOrder);
-  const stockOrderLoaded = useRef(false);
-  const mergeByGroupKey = useMemo(() => {
-    const map = new Map<string, BoardMergeGroup>();
-    for (const group of merges ?? []) map.set(group.groupKey, group);
-    return map;
-  }, [merges]);
   const lifecycleMap = useMemo(() => {
     const map = new Map<string, ThemeLifecycle>();
     for (const lc of themeLifecycles) {
@@ -390,25 +407,40 @@ export function EchelonGrid({
       }
       map.get(row.themeName)!.push(row);
     }
+    for (const key of emptyBoardKeys ?? []) {
+      if (!map.has(key)) {
+        order.push(key);
+        map.set(key, []);
+      }
+    }
     return order.map((themeName) => ({
       key: themeName,
       rows: orderRowsByUser(map.get(themeName)!, stockOrder[themeName]),
     }));
-  }, [rows, stockOrder]);
+  }, [rows, stockOrder, emptyBoardKeys]);
+
+  const allThemeNames = useMemo(() => {
+    const names = new Set(rows.map((row) => row.themeName));
+    for (const key of emptyBoardKeys ?? []) names.add(key);
+    return names;
+  }, [rows, emptyBoardKeys]);
 
   const [collapsed, setCollapsed] = useState<Set<string>>(() => {
     // 真实数据板块多或行数大时默认折叠，先看板块全景，点击逐个展开
     const themeNames = new Set(rows.map((row) => row.themeName));
-    return themeNames.size > DEFAULT_COLLAPSE_GROUP_THRESHOLD ||
-      rows.length > DEFAULT_COLLAPSE_ROW_THRESHOLD
-      ? themeNames
-      : new Set<string>();
+    for (const key of emptyBoardKeys ?? []) themeNames.add(key);
+    const shouldCollapse =
+      themeNames.size > DEFAULT_COLLAPSE_GROUP_THRESHOLD ||
+      rows.length > DEFAULT_COLLAPSE_ROW_THRESHOLD;
+    if (!shouldCollapse) return new Set<string>();
+    if (focusBoardKey) themeNames.delete(focusBoardKey);
+    return themeNames;
   });
 
   const seenThemes = useRef<Set<string>>(new Set());
   useEffect(() => {
     // 切换时间范围后新出现的板块也默认折叠，避免大范围视图重新展开
-    const themeNames = new Set(rows.map((row) => row.themeName));
+    const themeNames = allThemeNames;
     if (
       themeNames.size <= DEFAULT_COLLAPSE_GROUP_THRESHOLD &&
       rows.length <= DEFAULT_COLLAPSE_ROW_THRESHOLD
@@ -421,7 +453,24 @@ export function EchelonGrid({
     if (unseen.length > 0) {
       setCollapsed((prev) => new Set([...prev, ...unseen]));
     }
-  }, [rows]);
+  }, [allThemeNames, rows.length]);
+
+  useEffect(() => {
+    if (!focusBoardKey) return;
+    setCollapsed((prev) => {
+      if (!prev.has(focusBoardKey)) return prev;
+      const next = new Set(prev);
+      next.delete(focusBoardKey);
+      return next;
+    });
+    const timer = window.setTimeout(() => {
+      const el = document.querySelector<HTMLElement>(
+        `[data-board-key="${CSS.escape(focusBoardKey)}"]`
+      );
+      el?.scrollIntoView({ block: "nearest" });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [focusBoardKey]);
 
   const toggleTheme = (key: string) => {
     setCollapsed((prev) => {
@@ -435,9 +484,9 @@ export function EchelonGrid({
   const [recognition, setRecognition] = useState<Record<string, Recognition>>(
     () => ({ ...(initialMarks ?? {}) })
   );
-  const recognitionLoaded = useRef(false);
+  const [recognitionReady, setRecognitionReady] = useState(false);
   const canPersistRemote = Boolean(
-    marksUserId && isSupabaseConfigured()
+    personalOn && marksUserId && isSupabaseConfigured()
   );
 
   // 板块周期阶段（用户点击日期格手填）：登录写库，未登录降级 localStorage；
@@ -451,9 +500,13 @@ export function EchelonGrid({
     }
     return init;
   });
-  const stagesLoaded = useRef(false);
+  const [stagesReady, setStagesReady] = useState(false);
 
   useEffect(() => {
+    if (!personalOn) {
+      setStagesReady(true);
+      return;
+    }
     try {
       const raw = window.localStorage.getItem(STAGE_STORAGE_KEY);
       const syncFailed =
@@ -482,21 +535,25 @@ export function EchelonGrid({
     } catch {
       // 本地阶段记录损坏时忽略
     }
-    stagesLoaded.current = true;
-  }, [canPersistRemote]);
+    setStagesReady(true);
+  }, [canPersistRemote, personalOn]);
 
   useEffect(() => {
-    if (!stagesLoaded.current) return;
+    if (!personalOn || !stagesReady) return;
     try {
       window.localStorage.setItem(STAGE_STORAGE_KEY, JSON.stringify(stages));
     } catch {
       // 隐私模式等无法写入时忽略
     }
-  }, [stages]);
+  }, [stages, stagesReady, personalOn]);
 
   useEffect(() => {
+    if (!personalOn) {
+      setRecognitionReady(true);
+      return;
+    }
     if (canPersistRemote) {
-      recognitionLoaded.current = true;
+      setRecognitionReady(true);
       return;
     }
     try {
@@ -520,11 +577,11 @@ export function EchelonGrid({
     } catch {
       // 本地标记损坏时忽略
     }
-    recognitionLoaded.current = true;
-  }, [canPersistRemote]);
+    setRecognitionReady(true);
+  }, [canPersistRemote, personalOn]);
 
   useEffect(() => {
-    if (!recognitionLoaded.current || canPersistRemote) return;
+    if (!personalOn || !recognitionReady || canPersistRemote) return;
     try {
       window.localStorage.setItem(
         RECOGNITION_STORAGE_KEY,
@@ -533,15 +590,19 @@ export function EchelonGrid({
     } catch {
       // 隐私模式等无法写入时忽略
     }
-  }, [recognition, canPersistRemote]);
+  }, [recognition, recognitionReady, canPersistRemote, personalOn]);
 
   // 特别关注：有行 / 有记录即已关注，只用于列表置顶
   const [favorites, setFavorites] = useState<string[]>(() => initialFavorites ?? []);
-  const favoritesLoaded = useRef(false);
+  const [favoritesReady, setFavoritesReady] = useState(false);
 
   useEffect(() => {
+    if (!personalOn) {
+      setFavoritesReady(true);
+      return;
+    }
     if (canPersistRemote) {
-      favoritesLoaded.current = true;
+      setFavoritesReady(true);
       return;
     }
     try {
@@ -549,29 +610,38 @@ export function EchelonGrid({
       if (raw) {
         const parsed: unknown = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          setFavorites(parsed.filter((key): key is string => typeof key === "string" && key !== ""));
+          const restored = parsed.filter(
+            (key): key is string => typeof key === "string" && key !== ""
+          );
+          // 初始置顶（服务端/本地跟踪板块）优先，本地镜像只补充
+          setFavorites((prev) => [...new Set([...prev, ...restored])]);
         }
       }
     } catch {
       // 本地关注记录损坏时忽略
     }
-    favoritesLoaded.current = true;
-  }, [canPersistRemote]);
+    setFavoritesReady(true);
+  }, [canPersistRemote, personalOn]);
 
   useEffect(() => {
-    if (!favoritesLoaded.current || canPersistRemote) return;
+    if (!personalOn || !favoritesReady || canPersistRemote) return;
     try {
       window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites));
     } catch {
       // 隐私模式等无法写入时忽略
     }
-  }, [favorites, canPersistRemote]);
+  }, [favorites, favoritesReady, canPersistRemote, personalOn]);
 
   const followedSet = useMemo(() => new Set(favorites), [favorites]);
 
+  const [stockOrderReady, setStockOrderReady] = useState(false);
   useEffect(() => {
+    if (!personalOn) {
+      setStockOrderReady(true);
+      return;
+    }
     if (canPersistRemote) {
-      stockOrderLoaded.current = true;
+      setStockOrderReady(true);
       return;
     }
     try {
@@ -595,12 +665,12 @@ export function EchelonGrid({
     } catch {
       // 本地排序记录损坏时忽略
     }
-    stockOrderLoaded.current = true;
-  }, [canPersistRemote]);
+    setStockOrderReady(true);
+  }, [canPersistRemote, personalOn]);
 
   useEffect(() => {
     stockOrderRef.current = stockOrder;
-    if (!stockOrderLoaded.current || canPersistRemote) return;
+    if (!personalOn || !stockOrderReady || canPersistRemote) return;
     try {
       window.localStorage.setItem(
         STOCK_ORDER_STORAGE_KEY,
@@ -609,7 +679,7 @@ export function EchelonGrid({
     } catch {
       // 隐私模式等无法写入时忽略
     }
-  }, [stockOrder, canPersistRemote]);
+  }, [stockOrder, stockOrderReady, canPersistRemote, personalOn]);
 
   const groups = useMemo(() => {
     if (filter === "all") return themeGroups;
@@ -622,27 +692,63 @@ export function EchelonGrid({
       .filter((group) => group.rows.length > 0);
   }, [themeGroups, filter, recognition]);
 
-  /** 特别关注的板块置顶；其余按成组日（进入视野的日期）排序，越靠近现在越靠前（同一天按名称，同名时系统板块在前） */
+  const isBoardEnded = useCallback(
+    (groupKey: string) => trackedBoardInfo?.[groupKey]?.status === "ended",
+    [trackedBoardInfo]
+  );
+  const canEditBoard = useCallback(
+    (groupKey: string) => personalOn && !isBoardEnded(groupKey),
+    [personalOn, isBoardEnded]
+  );
+
+  /**
+   * 板块发现：固定按成组日倒序（最新在上），同成组日按名称；
+   * 我的跟踪：未结束跟踪全部在上、已结束全部在下；组内置顶优先，再按创建/结束时间倒序。
+   */
   const sortedGroups = useMemo(() => {
     const startOf = (key: string) => {
       const meta = boardMeta?.[key];
-      return meta?.groupedDate ?? meta?.startDate ?? lifecycleMap.get(key)?.startDate ?? "";
+      return (
+        meta?.groupedDate ??
+        meta?.startDate ??
+        trackedBoardInfo?.[key]?.sourceGroupedDate ??
+        trackedBoardInfo?.[key]?.sourceStartDate ??
+        lifecycleMap.get(key)?.startDate ??
+        ""
+      );
     };
+    const nameOf = (key: string) =>
+      boardMeta?.[key]?.name ??
+      trackedBoardInfo?.[key]?.sourceName ??
+      key;
     return [...groups].sort((a, b) => {
-      const followDiff =
-        Number(isFollowedBoard(b.key, followedSet, mergeByGroupKey)) -
-        Number(isFollowedBoard(a.key, followedSet, mergeByGroupKey));
-      if (followDiff !== 0) return followDiff;
-      const startA = startOf(a.key);
-      const startB = startOf(b.key);
-      if (startA !== startB) return startB.localeCompare(startA);
-      // 同名板块：系统板块排在自定义板块之前，避免两行位置随机
-      const customA = isCustomBoardKey(a.key);
-      const customB = isCustomBoardKey(b.key);
-      if (customA !== customB) return customA ? 1 : -1;
-      return a.key.localeCompare(b.key, "zh-Hans-CN");
+      if (isDiscover) {
+        const groupedA = startOf(a.key);
+        const groupedB = startOf(b.key);
+        if (groupedA !== groupedB) return groupedB.localeCompare(groupedA);
+        return nameOf(a.key).localeCompare(nameOf(b.key), "zh-Hans-CN");
+      }
+      const infoA = trackedBoardInfo?.[a.key];
+      const infoB = trackedBoardInfo?.[b.key];
+      const endedDiff =
+        Number(infoA?.status === "ended") - Number(infoB?.status === "ended");
+      if (endedDiff !== 0) return endedDiff;
+      const pinnedA = followedSet.has(a.key) || Boolean(infoA?.pinnedAt);
+      const pinnedB = followedSet.has(b.key) || Boolean(infoB?.pinnedAt);
+      const pinnedDiff = Number(pinnedB) - Number(pinnedA);
+      if (pinnedDiff !== 0) return pinnedDiff;
+      const timeA =
+        infoA?.status === "ended"
+          ? infoA.endedAt ?? infoA.createdAt
+          : infoA?.createdAt ?? startOf(a.key);
+      const timeB =
+        infoB?.status === "ended"
+          ? infoB.endedAt ?? infoB.createdAt
+          : infoB?.createdAt ?? startOf(b.key);
+      if (timeA !== timeB) return timeB.localeCompare(timeA);
+      return nameOf(a.key).localeCompare(nameOf(b.key), "zh-Hans-CN");
     });
-  }, [groups, followedSet, mergeByGroupKey, boardMeta, lifecycleMap]);
+  }, [groups, isDiscover, followedSet, boardMeta, trackedBoardInfo, lifecycleMap]);
 
   /** 当前选中的股票（按板块 + 代码定位，同一只股票可属于多个板块） */
   const [selected, setSelected] = useState<{
@@ -715,12 +821,12 @@ export function EchelonGrid({
     const labels: Record<string, string> = {};
     for (const group of sortedGroups) {
       const meta = boardMeta?.[group.key];
-      const label = meta ? formatBoardLabel(meta) : group.key;
-      // 自定义板块（永久合并）在图例里始终带标识，避免与同名系统板块混淆
-      labels[group.key] = isCustomBoardKey(group.key) ? `${label} · 自定义` : label;
+      labels[group.key] = meta
+        ? formatBoardLabel(meta)
+        : trackedBoardInfo?.[group.key]?.sourceName ?? group.key;
     }
     return buildPowerChart({ groups: sortedGroups, days, recognition, labels });
-  }, [sortedGroups, days, recognition, boardMeta]);
+  }, [sortedGroups, days, recognition, boardMeta, trackedBoardInfo]);
 
   const expandAll = () => setCollapsed(new Set());
   const collapseAll = () => setCollapsed(new Set(sortedGroups.map((g) => g.key)));
@@ -734,6 +840,7 @@ export function EchelonGrid({
 
   const openRecognitionMenu = useCallback(
     (row: GridRow, el: HTMLElement, point?: { x: number; y: number }) => {
+      if (!canEditBoard(row.themeName)) return;
       const rect = el.getBoundingClientRect();
       const MENU_WIDTH = 148;
       const MENU_HEIGHT = 288;
@@ -750,7 +857,7 @@ export function EchelonGrid({
           : anchorBottom + 4;
       setMenu({ rowId: row.id, name: row.displayName, left, top });
     },
-    []
+    [canEditBoard]
   );
 
   const handleStockContextMenu = useCallback(
@@ -773,17 +880,15 @@ export function EchelonGrid({
     [openRecognitionMenu]
   );
 
-  const pickRecognition = (value: Recognition | null, restoreAuto = false) => {
+  const pickRecognition = (value: Recognition | null) => {
     if (!menu) return;
     const rowId = menu.rowId;
     const separator = rowId.lastIndexOf("|");
     const boardKey = separator >= 0 ? rowId.slice(0, separator) : rowId;
     const thscode = separator >= 0 ? rowId.slice(separator + 1) : "";
-    const autoValue = autoMarks?.[rowId];
     setRecognition((prev) => {
       const next = { ...prev };
       if (value) next[rowId] = value;
-      else if (restoreAuto && autoValue) next[rowId] = autoValue;
       else delete next[rowId];
       return next;
     });
@@ -792,34 +897,26 @@ export function EchelonGrid({
     if (!canPersistRemote || !marksUserId || !thscode) return;
     try {
       const supabase = createClient();
-      // 取消标签时若存在自动标记，则落库占位值显式覆盖；否则直接删除手动记录
-      const writeValue = value
-        ? value
-        : !restoreAuto && autoValue
-          ? CLEARED_RECOGNITION_MARK
-          : null;
-      if (writeValue) {
+      if (value) {
         void supabase
-          .from("board_user_marks")
+          .from("user_tracked_board_marks")
           .upsert(
             {
-              user_id: marksUserId,
-              board_key: boardKey,
+              tracked_board_id: boardKey,
               thscode,
-              mark: writeValue,
+              mark: value,
               updated_at: new Date().toISOString(),
             },
-            { onConflict: "user_id,board_key,thscode" }
+            { onConflict: "tracked_board_id,thscode" }
           )
           .then(({ error }) => {
             if (error) console.warn("[marks] 保存手动标记失败：", error.message);
           });
       } else {
         void supabase
-          .from("board_user_marks")
+          .from("user_tracked_board_marks")
           .delete()
-          .eq("user_id", marksUserId)
-          .eq("board_key", boardKey)
+          .eq("tracked_board_id", boardKey)
           .eq("thscode", thscode)
           .then(({ error }) => {
             if (error) console.warn("[marks] 清除手动标记失败：", error.message);
@@ -881,16 +978,15 @@ export function EchelonGrid({
       const supabase = createClient();
       if (value) {
         void supabase
-          .from("board_user_cycle_stages")
+          .from("user_tracked_board_stages")
           .upsert(
             {
-              user_id: marksUserId,
-              board_key: boardKey,
+              tracked_board_id: boardKey,
               trade_date: date,
               stage: value,
               updated_at: new Date().toISOString(),
             },
-            { onConflict: "user_id,board_key,trade_date" }
+            { onConflict: "tracked_board_id,trade_date" }
           )
           .then(({ error }) => {
             if (error) {
@@ -902,10 +998,9 @@ export function EchelonGrid({
           });
       } else {
         void supabase
-          .from("board_user_cycle_stages")
+          .from("user_tracked_board_stages")
           .delete()
-          .eq("user_id", marksUserId)
-          .eq("board_key", boardKey)
+          .eq("tracked_board_id", boardKey)
           .eq("trade_date", date)
           .then(({ error }) => {
             if (error) {
@@ -953,16 +1048,15 @@ export function EchelonGrid({
       const supabase = createClient();
       const now = new Date().toISOString();
       const { error } = await supabase
-        .from("board_user_stock_order")
+        .from("user_tracked_board_stock_order")
         .upsert(
           orderedCodes.map((thscode, index) => ({
-            user_id: marksUserId,
-            board_key: boardKey,
+            tracked_board_id: boardKey,
             thscode,
             sort_index: index,
             updated_at: now,
           })),
-          { onConflict: "user_id,board_key,thscode" }
+          { onConflict: "tracked_board_id,thscode" }
         );
       if (error) console.warn("[stock-order] 保存股票排序失败：", error.message);
     } catch (error) {
@@ -998,6 +1092,7 @@ export function EchelonGrid({
     row: GridRow,
     visibleRows: GridRow[]
   ) => {
+    if (!canEditBoard(boardKey)) return;
     if (event.pointerType === "mouse" && event.button !== 0) return;
     event.stopPropagation();
     stockDragCleanupRef.current?.();
@@ -1119,49 +1214,45 @@ export function EchelonGrid({
     return () => stockDragCleanupRef.current?.();
   }, []);
 
-  /** 点亮/取消特别关注：合并板块的关注落到它的全部成员板块上 */
+  /** 置顶 / 取消置顶：只对个人跟踪板块生效 */
   const toggleFavorite = (groupKey: string) => {
-    const mergeGroup = isMergeBoardKey(groupKey)
-      ? mergeByGroupKey.get(mergeGroupKeyOf(groupKey))
-      : undefined;
-    const keys = mergeGroup?.boardKeys ?? [groupKey];
-    const wasFollowed = isFollowedBoard(groupKey, followedSet, mergeByGroupKey);
+    if (!personalOn) return;
+    const wasFollowed = followedSet.has(groupKey);
     setFavorites((prev) =>
       wasFollowed
-        ? prev.filter((key) => !keys.includes(key))
-        : [...new Set([...prev, ...keys])]
+        ? prev.filter((key) => key !== groupKey)
+        : [...new Set([...prev, groupKey])]
     );
-
-    if (!canPersistRemote || !marksUserId) return;
-    try {
-      const supabase = createClient();
-      if (wasFollowed) {
-        void supabase
-          .from("board_user_favorites")
-          .delete()
-          .eq("user_id", marksUserId)
-          .in("board_key", keys)
-          .then(({ error }) => {
-            if (error) console.warn("[favorites] 取消特别关注失败：", error.message);
-          });
-      } else {
-        void supabase
-          .from("board_user_favorites")
-          .upsert(
-            keys.map((boardKey) => ({ user_id: marksUserId, board_key: boardKey })),
-            { onConflict: "user_id,board_key" }
-          )
-          .then(({ error }) => {
-            if (error) console.warn("[favorites] 保存特别关注失败：", error.message);
-          });
-      }
-    } catch (error) {
-      console.warn(
-        "[favorites] 特别关注写入异常：",
-        error instanceof Error ? error.message : error
-      );
-    }
+    onTogglePinBoard?.(groupKey, !wasFollowed);
   };
+
+  /** 跟踪板块行右键菜单（调整股票 / 结束跟踪 / 恢复跟踪） */
+  const [boardMenu, setBoardMenu] = useState<{
+    boardKey: string;
+    name: string;
+    left: number;
+    top: number;
+  } | null>(null);
+
+  const openBoardMenu = useCallback(
+    (groupKey: string, name: string, event: React.MouseEvent<HTMLElement>) => {
+      if (isDiscover || !personalOn) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const MENU_WIDTH = 132;
+      const MENU_HEIGHT = 96;
+      const left = Math.max(
+        8,
+        Math.min(event.clientX, window.innerWidth - MENU_WIDTH - 8)
+      );
+      const top =
+        event.clientY + MENU_HEIGHT > window.innerHeight
+          ? Math.max(8, event.clientY - MENU_HEIGHT)
+          : event.clientY;
+      setBoardMenu({ boardKey: groupKey, name, left, top });
+    },
+    [isDiscover, personalOn]
+  );
 
   const dataWidth = days.length * COL_WIDTH;
 
@@ -1555,33 +1646,41 @@ export function EchelonGrid({
           {sortedGroups.map((group, groupIndex) => {
             const isCollapsed = collapsed.has(group.key);
             const meta = metaForGroup(group.key);
+            const info = trackedBoardInfo?.[group.key];
             const lc = lifecycleMap.get(group.key);
-            const boardName = meta?.name ?? group.key;
-            const startDate = meta?.startDate ?? lc?.startDate;
-            const groupedDate = meta?.groupedDate;
-            const mergeGroup = isVirtualBoardKey(group.key)
-              ? mergeByGroupKey.get(mergeGroupKeyOf(group.key))
-              : undefined;
-            const followed = isFollowedBoard(group.key, followedSet, mergeByGroupKey);
-            const currentStage = latestStageForGroup(group.key);
-            const boardKindTag = isCustomBoardKey(group.key)
-              ? { label: "自定义", className: "bg-violet-500/15 text-violet-700 dark:text-violet-300" }
-              : isMergeBoardKey(group.key)
-                ? { label: "临时合并", className: "bg-amber-500/15 text-amber-700 dark:text-amber-300" }
-                : null;
+            const boardName = meta?.name ?? info?.sourceName ?? group.key;
+            const startDate = meta?.startDate ?? info?.sourceStartDate ?? lc?.startDate;
+            const groupedDate = meta?.groupedDate ?? info?.sourceGroupedDate;
+            const followed = followedSet.has(group.key) || Boolean(info?.pinnedAt);
+            const currentStage = personalOn ? latestStageForGroup(group.key) : undefined;
+            const ended = isBoardEnded(group.key);
+            const editable = canEditBoard(group.key);
+            const isNew = isDiscover && Boolean(groupedDate && newGroupedDates.has(groupedDate));
+            const systemEnded = Boolean(meta?.endDate);
+            const trackedState = trackedSourceSet.has(group.key);
+            const tooltip = `启动日：${startDate ?? "-"}；成组日：${groupedDate ?? startDate ?? "-"}${
+              meta
+                ? `；今日涨停 ${meta.latestCount} 家 · 最高 ${meta.latestMaxBoard} 板 · 活口 ${meta.latestAliveCount} · 封板率 ${Math.round(meta.latestSealRate * 100)}% · 跟踪 ${group.rows.length} 只`
+                : ""
+            }`;
             return (
-              <section key={group.key} className="border-b border-line/80">
+              <section
+                key={group.key}
+                data-board-key={group.key}
+                className={`border-b border-line/80 ${ended ? "opacity-75" : ""}`}
+              >
                 <div
                   className="relative flex h-16 items-stretch bg-surface/90 hover:bg-line/80"
                   onMouseEnter={() => setHoveredGroupKey(group.key)}
                   onMouseLeave={() =>
                     setHoveredGroupKey((prev) => (prev === group.key ? null : prev))
                   }
+                  onContextMenu={(event) => openBoardMenu(group.key, boardName, event)}
                 >
                 <button
                   type="button"
                   onClick={() => toggleTheme(group.key)}
-                  className="flex h-16 min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 text-left"
+                  className="flex h-16 min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 pr-16 text-left"
                 >
                     <span className="flex w-full min-w-0 items-start gap-1.5">
                       <span className="mt-0.5 shrink-0 text-[13px] text-inkMuted" aria-hidden>
@@ -1590,95 +1689,148 @@ export function EchelonGrid({
                       <span className="flex min-w-0 flex-1 flex-wrap items-start gap-x-1 gap-y-0.5">
                         <span
                           className="min-w-0 max-w-full truncate text-[15px] font-semibold leading-5 text-amber-800 dark:text-accent"
-                          title={
-                            mergeGroup
-                              ? `${formatBoardLabel(meta)}｜${
-                                  isCustomBoardKey(group.key) ? "自定义板块｜合并" : "合并"
-                                }自：${mergeGroup.boardKeys.join("、")}`
-                              : meta
-                                ? formatBoardLabel(meta)
-                                : group.key
-                          }
+                          title={tooltip}
                         >
                           {boardName}
                         </span>
-                        {boardKindTag || currentStage || lc?.status === "ended" ? (
-                          <span className="flex shrink-0 items-start gap-1">
-                            {boardKindTag ? (
-                              <span
-                                className={`mt-0.5 shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[10px] font-medium leading-none ${boardKindTag.className}`}
-                              >
-                                {boardKindTag.label}
-                              </span>
-                            ) : null}
-                            {currentStage ? (
-                              <span
-                                className={`mt-0.5 shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[11px] font-medium leading-none ${STAGE_BADGE_CLASS[currentStage.stage]}`}
-                                title={stageTooltip(currentStage.stage, currentStage.date, lc)}
-                              >
-                                {currentStage.stage}
-                              </span>
-                            ) : lc?.status === "ended" ? (
-                              <span
-                                className="mt-0.5 shrink-0 whitespace-nowrap rounded bg-line px-1 py-0.5 text-[11px] text-inkMuted"
-                                title={
-                                  lc.leaderAtEnd
-                                    ? `高标 ${lc.leaderAtEnd.name} 峰值 ${lc.leaderAtEnd.peakPrice.toFixed(2)} → ${lc.leaderAtEnd.lastPrice.toFixed(2)}`
-                                    : undefined
-                                }
-                              >
-                                已结束
-                              </span>
-                            ) : null}
+                        {isNew ? (
+                          <span className="mt-0.5 shrink-0 whitespace-nowrap rounded bg-accent/15 px-1 py-0.5 text-[10px] font-medium leading-none text-accent">
+                            新
                           </span>
                         ) : null}
+                        <span className="flex shrink-0 items-start gap-1">
+                          {isDiscover ? (
+                            <span
+                              className={`mt-0.5 shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[10px] font-medium leading-none ${
+                                systemEnded
+                                  ? "bg-line text-inkMuted"
+                                  : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              }`}
+                            >
+                              {systemEnded ? "已结束" : "进行中"}
+                            </span>
+                          ) : (
+                            <span
+                              className={`mt-0.5 shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[10px] font-medium leading-none ${
+                                info?.status === "ended"
+                                  ? "bg-line text-inkMuted"
+                                  : info?.sourceEndDate
+                                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                    : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              }`}
+                            >
+                              {info?.status === "ended"
+                                ? "已结束跟踪"
+                                : info?.sourceEndDate
+                                  ? "原板块已结束"
+                                  : "跟踪中"}
+                            </span>
+                          )}
+                          {currentStage ? (
+                            <span
+                              className={`mt-0.5 shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[11px] font-medium leading-none ${STAGE_BADGE_CLASS[currentStage.stage]}`}
+                              title={stageTooltip(currentStage.stage, currentStage.date, lc)}
+                            >
+                              {currentStage.stage}
+                            </span>
+                          ) : null}
+                        </span>
                       </span>
                     </span>
-                    <span
-                      className="truncate pl-4 pr-6 text-[11px] leading-3 text-inkDim"
-                      title={`启动日（板块内最先涨停）：${startDate ?? "-"}；成组日（首次≥4家成组、进入视野）：${groupedDate ?? startDate ?? "-"}${
-                        mergeGroup
-                          ? `；${
-                              isCustomBoardKey(group.key)
-                                ? "自定义板块"
-                                : `合并 ${mergeGroup.boardKeys.length} 个板块`
-                            }`
-                          : ""
-                      }${
-                        meta
-                          ? `；今日涨停 ${meta.latestCount} 家 · 最高 ${meta.latestMaxBoard} 板 · 活口 ${meta.latestAliveCount} · 封板率 ${Math.round(meta.latestSealRate * 100)}% · 跟踪 ${group.rows.length} 只`
-                          : ""
-                      }`}
-                    >
-                      启动 {startDate ? shortDate(startDate) : "-"} · 成组{" "}
-                      {groupedDate
-                        ? shortDate(groupedDate)
-                        : startDate
-                          ? shortDate(startDate)
-                          : "-"}{" "}
-                      · 今日涨停 {meta ? meta.latestCount : "-"}
-                    </span>
+                    {isDiscover ? (
+                      <span
+                        className="truncate pl-4 pr-2 text-[11px] leading-3 text-inkDim"
+                        title={tooltip}
+                      >
+                        启动 {startDate ? shortDate(startDate) : "-"} · 成组{" "}
+                        {groupedDate
+                          ? shortDate(groupedDate)
+                          : startDate
+                            ? shortDate(startDate)
+                            : "-"}{" "}
+                        · 今日涨停 {meta ? meta.latestCount : "-"}
+                      </span>
+                    ) : (
+                      <>
+                        <span
+                          className="truncate pl-4 pr-2 text-[10px] leading-3 text-inkDim"
+                          title={tooltip}
+                        >
+                          {info?.status === "ended"
+                            ? `已结束跟踪 · 保留数据 · 来源：${info.sourceName}`
+                            : info?.sourceEndDate
+                              ? `原板块已结束 · 继续跟踪 · 来源：${info.sourceName}`
+                              : `来源：板块发现 · ${info?.sourceName ?? meta?.name ?? boardName}`}
+                        </span>
+                        <span
+                          className="truncate pl-4 pr-2 text-[10px] leading-3 text-inkDim"
+                          title={tooltip}
+                        >
+                          自动 {info?.autoCount ?? 0} · 手动 {info?.manualCount ?? 0} · 已移除{" "}
+                          {info?.removedCount ?? 0} · 今日涨停 {meta ? meta.latestCount : "-"} · 最高{" "}
+                          {meta ? meta.latestMaxBoard : "-"}
+                        </span>
+                      </>
+                    )}
                   </button>
-                <button
-                  type="button"
-                  onClick={() => toggleFavorite(group.key)}
-                  aria-pressed={followed}
-                  aria-label={`${followed ? "取消特别关注" : "特别关注"} ${boardName}`}
-                  title={followed ? "取消特别关注" : "特别关注（置顶显示）"}
-                  className={`absolute bottom-1 right-1 flex h-5 w-5 items-center justify-center transition-opacity ${
-                    followed ? "text-amber-400" : "text-inkDim hover:text-amber-500"
-                  } ${
-                    hoveredGroupKey === group.key
-                      ? "pointer-events-auto opacity-100"
-                      : "pointer-events-none opacity-0 focus-visible:pointer-events-auto focus-visible:opacity-100"
-                  }`}
-                >
-                  <FollowStar followed={followed} />
-                </button>
+                {isDiscover ? (
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (trackedState) onOpenTrackedBoard?.(group.key);
+                      else onTrackBoard?.(group.key);
+                    }}
+                    className={`absolute right-1.5 top-1/2 -translate-y-1/2 shrink-0 whitespace-nowrap rounded border px-1.5 py-1 text-[10px] font-medium leading-none transition-colors ${
+                      trackedState
+                        ? "border-line text-inkMuted hover:bg-line/60"
+                        : "border-accent/40 bg-accent/10 text-accent hover:bg-accent/15"
+                    }`}
+                  >
+                    {trackedState ? "已跟踪" : "跟踪"}
+                  </button>
+                ) : (
+                  <>
+                    {info?.status !== "ended" ? (
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onManageStocks?.(group.key);
+                        }}
+                        className="absolute bottom-1 right-1 shrink-0 whitespace-nowrap rounded border border-line px-1.5 py-0.5 text-[10px] leading-none text-inkMuted transition-colors hover:border-accent/40 hover:text-accent"
+                      >
+                        调整股票
+                      </button>
+                    ) : null}
+                    {personalOn && !ended ? (
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          toggleFavorite(group.key);
+                        }}
+                        aria-pressed={followed}
+                        aria-label={`${followed ? "取消置顶" : "置顶"} ${boardName}`}
+                        title={followed ? "取消置顶" : "置顶显示"}
+                        className={`absolute right-1 top-1 flex h-5 w-5 items-center justify-center transition-opacity ${
+                          followed ? "text-amber-400" : "text-inkDim hover:text-amber-500"
+                        } ${
+                          hoveredGroupKey === group.key
+                            ? "pointer-events-auto opacity-100"
+                            : "pointer-events-none opacity-0 focus-visible:pointer-events-auto focus-visible:opacity-100"
+                        }`}
+                      >
+                        <FollowStar followed={followed} />
+                      </button>
+                    ) : null}
+                  </>
+                )}
                 </div>
                 {!isCollapsed
                   ? group.rows.map((row, indexInGroup) => {
-                      const mark = recognition[row.id];
+                      const mark = personalOn ? recognition[row.id] : undefined;
+                      const isManual = !isDiscover && manualSet.has(row.id);
                       const isSelected =
                         selected?.boardKey === group.key &&
                         selected.thscode === row.thscode;
@@ -1700,15 +1852,22 @@ export function EchelonGrid({
                               thscode: row.thscode,
                             });
                           }}
-                          onContextMenu={(event) => {
-                            event.preventDefault();
-                            handleStockContextMenu(row, event.currentTarget, {
-                              x: event.clientX,
-                              y: event.clientY,
-                            });
-                          }}
-                          onPointerDown={(event) =>
-                            startStockDrag(event, group.key, row, group.rows)
+                          onContextMenu={
+                            editable
+                              ? (event) => {
+                                  event.preventDefault();
+                                  handleStockContextMenu(row, event.currentTarget, {
+                                    x: event.clientX,
+                                    y: event.clientY,
+                                  });
+                                }
+                              : undefined
+                          }
+                          onPointerDown={
+                            editable
+                              ? (event) =>
+                                  startStockDrag(event, group.key, row, group.rows)
+                              : undefined
                           }
                           className={`group/row relative flex min-h-[48px] cursor-pointer select-none flex-col justify-center border-b border-line/40 py-1 pl-9 pr-6 last:border-b-0 hover:bg-line/40 active:bg-line/50 ${
                             isDragging
@@ -1717,7 +1876,11 @@ export function EchelonGrid({
                                 ? "bg-accent/10 ring-1 ring-inset ring-accent/50"
                                 : ""
                           }`}
-                          title={`${row.displayName} ${row.thscode}（点击查看K线，右键标记辨识度，长按拖动调整顺序）`}
+                          title={
+                            editable
+                              ? `${row.displayName} ${row.thscode}（点击查看K线，右键标记辨识度，长按拖动调整顺序）`
+                              : `${row.displayName} ${row.thscode}（点击查看K线）`
+                          }
                         >
                           {isSelected ? (
                             <span
@@ -1727,6 +1890,11 @@ export function EchelonGrid({
                           ) : null}
                           <div className="flex min-w-0 items-center gap-1 text-[13px] font-medium text-ink">
                             <span className="truncate">{row.displayName}</span>
+                            {isManual ? (
+                              <span className="shrink-0 whitespace-nowrap rounded bg-line/60 px-1 py-0.5 text-[10px] font-normal leading-none text-inkDim">
+                                手动
+                              </span>
+                            ) : null}
                             {mark ? (
                               <span
                                 className={`shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[10px] font-medium leading-none ${RECOGNITION_TAG_CLASS[mark]}`}
@@ -1739,36 +1907,38 @@ export function EchelonGrid({
                             {indexInGroup === 0 ? "龙头" : `第 ${indexInGroup + 1} 梯`} ·{" "}
                             {row.thscode.slice(0, 6)}
                           </div>
-                          <button
-                            type="button"
-                            aria-label={`长按拖动调整 ${row.displayName} 顺序`}
-                            title="长按拖动调整顺序"
-                            onClick={(event) => event.stopPropagation()}
-                            onPointerDown={(event) => {
-                              event.stopPropagation();
-                              startStockDrag(event, group.key, row, group.rows);
-                            }}
-                            className={`absolute right-1 top-1/2 flex h-6 w-4 -translate-y-1/2 touch-none select-none items-center justify-center rounded transition-opacity [@media(hover:none)]:opacity-100 ${
-                              draggingStock?.boardKey === group.key &&
-                              draggingStock.thscode === row.thscode
-                                ? "cursor-grabbing bg-line/60 text-accent opacity-100"
-                                : "cursor-grab text-inkDim opacity-0 group-hover/row:opacity-100 hover:bg-line/60 hover:text-ink focus-visible:opacity-100"
-                            }`}
-                          >
-                            <svg
-                              viewBox="0 0 10 16"
-                              className="h-3.5 w-3.5"
-                              fill="currentColor"
-                              aria-hidden
+                          {editable ? (
+                            <button
+                              type="button"
+                              aria-label={`长按拖动调整 ${row.displayName} 顺序`}
+                              title="长按拖动调整顺序"
+                              onClick={(event) => event.stopPropagation()}
+                              onPointerDown={(event) => {
+                                event.stopPropagation();
+                                startStockDrag(event, group.key, row, group.rows);
+                              }}
+                              className={`absolute right-1 top-1/2 flex h-6 w-4 -translate-y-1/2 touch-none select-none items-center justify-center rounded transition-opacity [@media(hover:none)]:opacity-100 ${
+                                draggingStock?.boardKey === group.key &&
+                                draggingStock.thscode === row.thscode
+                                  ? "cursor-grabbing bg-line/60 text-accent opacity-100"
+                                  : "cursor-grab text-inkDim opacity-0 group-hover/row:opacity-100 hover:bg-line/60 hover:text-ink focus-visible:opacity-100"
+                              }`}
                             >
-                              <circle cx="2" cy="3" r="1.3" />
-                              <circle cx="8" cy="3" r="1.3" />
-                              <circle cx="2" cy="8" r="1.3" />
-                              <circle cx="8" cy="8" r="1.3" />
-                              <circle cx="2" cy="13" r="1.3" />
-                              <circle cx="8" cy="13" r="1.3" />
-                            </svg>
-                          </button>
+                              <svg
+                                viewBox="0 0 10 16"
+                                className="h-3.5 w-3.5"
+                                fill="currentColor"
+                                aria-hidden
+                              >
+                                <circle cx="2" cy="3" r="1.3" />
+                                <circle cx="8" cy="3" r="1.3" />
+                                <circle cx="2" cy="8" r="1.3" />
+                                <circle cx="8" cy="8" r="1.3" />
+                                <circle cx="2" cy="13" r="1.3" />
+                                <circle cx="8" cy="13" r="1.3" />
+                              </svg>
+                            </button>
+                          ) : null}
                         </div>
                       );
                     })
@@ -1803,6 +1973,11 @@ export function EchelonGrid({
           <div style={{ width: dataWidth, minWidth: dataWidth }}>
             {sortedGroups.map((group, groupIndex) => {
               const isCollapsed = collapsed.has(group.key);
+              const editable = canEditBoard(group.key);
+              const boardName =
+                metaForGroup(group.key)?.name ??
+                trackedBoardInfo?.[group.key]?.sourceName ??
+                group.key;
               return (
                 <section
                   key={group.key}
@@ -1810,71 +1985,109 @@ export function EchelonGrid({
                 >
                   <div className="flex bg-surface/20">
                     {days.map((day) => {
-                      const stage = stageForGroup(group.key, day.date);
-                      const stageLabel =
-                        metaForGroup(group.key)?.name ?? group.key;
+                      const stage = personalOn ? stageForGroup(group.key, day.date) : undefined;
+                      const stageLabel = boardName;
                       return (
                         <div
                           key={day.date}
                           className="shrink-0 border-r border-line/30"
                           style={{ width: COL_WIDTH, flex: "0 0 auto" }}
                         >
-                          <button
-                            type="button"
-                            // 阻止冒泡到滚动区的拖拽逻辑（pointerdown 会触发 setDragging 并可能让 Safari 误判为拖动而吞掉 click）
-                            onPointerDown={(event) => event.stopPropagation()}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              openStageMenu(
-                                group.key,
-                                day.date,
-                                event.currentTarget,
-                                stageLabel
-                              );
-                            }}
-                            title={
-                              stage
-                                ? `板块周期：${stage}（${day.date}），点击修改`
-                                : `点击填写 ${day.date} 板块周期`
-                            }
-                            className={`group flex h-16 w-full items-center justify-center px-1 text-[11px] transition-colors ${
-                              stage
-                                ? `${STAGE_CELL_CLASS[stage]} hover:brightness-95 dark:hover:brightness-110`
-                                : "text-inkDim hover:bg-line/40"
-                            }`}
-                          >
-                            {stage ? (
-                              <span className="whitespace-nowrap text-xs font-semibold tracking-wide">
-                                {stage}
-                              </span>
-                            ) : isCollapsed ? (
-                              "…"
-                            ) : (
-                              <span className="text-[13px] text-inkDim/0 transition-colors group-hover:text-inkDim/70">
-                                ＋
-                              </span>
-                            )}
-                          </button>
+                          {editable ? (
+                            <button
+                              type="button"
+                              // 阻止冒泡到滚动区的拖拽逻辑（pointerdown 会触发 setDragging 并可能让 Safari 误判为拖动而吞掉 click）
+                              onPointerDown={(event) => event.stopPropagation()}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                openStageMenu(
+                                  group.key,
+                                  day.date,
+                                  event.currentTarget,
+                                  stageLabel
+                                );
+                              }}
+                              title={
+                                stage
+                                  ? `板块周期：${stage}（${day.date}），点击修改`
+                                  : `点击填写 ${day.date} 板块周期`
+                              }
+                              className={`group flex h-16 w-full items-center justify-center px-1 text-[11px] transition-colors ${
+                                stage
+                                  ? `${STAGE_CELL_CLASS[stage]} hover:brightness-95 dark:hover:brightness-110`
+                                  : "text-inkDim hover:bg-line/40"
+                              }`}
+                            >
+                              {stage ? (
+                                <span className="whitespace-nowrap text-xs font-semibold tracking-wide">
+                                  {stage}
+                                </span>
+                              ) : isCollapsed ? (
+                                "…"
+                              ) : (
+                                <span className="text-[13px] text-inkDim/0 transition-colors group-hover:text-inkDim/70">
+                                  ＋
+                                </span>
+                              )}
+                            </button>
+                          ) : (
+                            <div
+                              title={
+                                stage ? `板块周期：${stage}（${day.date}）` : undefined
+                              }
+                              className={`flex h-16 w-full items-center justify-center px-1 text-[11px] ${
+                                stage ? STAGE_CELL_CLASS[stage] : "text-inkDim"
+                              }`}
+                            >
+                              {stage ? (
+                                <span className="whitespace-nowrap text-xs font-semibold tracking-wide">
+                                  {stage}
+                                </span>
+                              ) : isCollapsed ? (
+                                "…"
+                              ) : null}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
                   </div>
                   {!isCollapsed
-                    ? group.rows.map((row) => (
-                        <DataRow
-                          key={row.id}
-                          row={row}
-                          days={days}
-                          selected={
-                            selected?.boardKey === group.key &&
-                            selected.thscode === row.thscode
-                          }
-                          onSelect={(target) =>
-                            setSelected({ boardKey: group.key, thscode: target.thscode })
-                          }
-                          onContextMenu={handleStockContextMenu}
-                        />
-                      ))
+                    ? group.rows.length > 0
+                      ? group.rows.map((row) => (
+                          <DataRow
+                            key={row.id}
+                            row={row}
+                            days={days}
+                            selected={
+                              selected?.boardKey === group.key &&
+                              selected.thscode === row.thscode
+                            }
+                            onSelect={(target) =>
+                              setSelected({ boardKey: group.key, thscode: target.thscode })
+                            }
+                            onContextMenu={editable ? handleStockContextMenu : undefined}
+                          />
+                        ))
+                      : mode === "tracked"
+                        ? (
+                            <div
+                              className="flex h-16 items-center justify-center gap-3 border-b border-line/40 px-4 text-xs text-inkDim"
+                              style={{ width: dataWidth }}
+                            >
+                              <span>暂无跟踪股票，可调整股票或等待板块新增</span>
+                              {trackedBoardInfo?.[group.key]?.status !== "ended" ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onManageStocks?.(group.key)}
+                                  className="rounded border border-line px-2 py-1 text-[11px] text-inkMuted hover:border-accent/40 hover:text-accent"
+                                >
+                                  调整股票
+                                </button>
+                              ) : null}
+                            </div>
+                          )
+                        : null
                     : null}
                   {groupIndex < sortedGroups.length - 1 ? (
                     <div className="h-4 bg-line/20" aria-hidden />
@@ -1906,10 +2119,7 @@ export function EchelonGrid({
               <span>辨识度类型</span>
               {recognition[menu.rowId] ? (
                 <span className="rounded bg-line px-1 py-0.5 text-[11px] font-normal text-inkMuted">
-                  {autoMarks?.[menu.rowId] &&
-                  recognition[menu.rowId] === autoMarks[menu.rowId]
-                    ? "自动"
-                    : "手动"}
+                  手动
                 </span>
               ) : null}
             </div>
@@ -1935,16 +2145,6 @@ export function EchelonGrid({
                 </button>
               );
             })}
-            {autoMarks?.[menu.rowId] &&
-            recognition[menu.rowId] !== autoMarks[menu.rowId] ? (
-              <button
-                type="button"
-                onClick={() => pickRecognition(null, true)}
-                className="mt-0.5 flex w-full items-center rounded px-2 py-1.5 text-left text-[13px] text-inkMuted hover:bg-line/60 hover:text-ink"
-              >
-                恢复自动
-              </button>
-            ) : null}
             {recognition[menu.rowId] ? (
               <button
                 type="button"
@@ -1954,6 +2154,65 @@ export function EchelonGrid({
                 取消标签
               </button>
             ) : null}
+          </div>
+        </>
+      ) : null}
+
+      {boardMenu ? (
+        <>
+          <div
+            className="fixed inset-0 z-40"
+            onPointerDown={() => setBoardMenu(null)}
+            onContextMenu={(event) => event.preventDefault()}
+            aria-hidden
+          />
+          <div
+            className="fixed z-50 w-[132px] overflow-hidden rounded-lg border border-line bg-surface p-1 shadow-xl"
+            style={{ left: boardMenu.left, top: boardMenu.top }}
+            role="menu"
+            aria-label="跟踪板块操作"
+          >
+            <div className="truncate px-2 pb-1 text-[11px] text-inkDim/70">
+              {boardMenu.name}
+            </div>
+            {isBoardEnded(boardMenu.boardKey) ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const key = boardMenu.boardKey;
+                  setBoardMenu(null);
+                  onRestoreBoard?.(key);
+                }}
+                className="flex w-full items-center rounded px-2 py-1.5 text-left text-[13px] text-inkMuted hover:bg-line/60 hover:text-ink"
+              >
+                恢复跟踪
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const key = boardMenu.boardKey;
+                    setBoardMenu(null);
+                    onManageStocks?.(key);
+                  }}
+                  className="flex w-full items-center rounded px-2 py-1.5 text-left text-[13px] text-inkMuted hover:bg-line/60 hover:text-ink"
+                >
+                  调整股票
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const key = boardMenu.boardKey;
+                    setBoardMenu(null);
+                    onEndBoard?.(key);
+                  }}
+                  className="flex w-full items-center rounded px-2 py-1.5 text-left text-[13px] text-red-500 hover:bg-red-500/10"
+                >
+                  结束跟踪
+                </button>
+              </>
+            )}
           </div>
         </>
       ) : null}
@@ -2029,13 +2288,7 @@ export function EchelonGrid({
             name={selectedItem.row.displayName}
             thscode={selected.thscode}
             boardName={metaForGroup(selected.boardKey)?.name ?? selected.boardKey}
-            boardTag={
-              isCustomBoardKey(selected.boardKey)
-                ? "自定义"
-                : isMergeBoardKey(selected.boardKey)
-                  ? "临时合并"
-                  : null
-            }
+            boardTag={null}
             recognition={recognition[boardRowId(selected.boardKey, selected.thscode)]}
             bars={selectedBars}
             index={selectedIndex}

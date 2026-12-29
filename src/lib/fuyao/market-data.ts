@@ -18,9 +18,10 @@ import {
   writeStockDailyPrices,
 } from "./board-store";
 import {
-  readActiveCustomBoardStocks,
-  syncAllCustomBoardMemberStocks,
-} from "./custom-boards";
+  readAllTrackedBoardStocks,
+  syncAllTrackedBoardStocks,
+} from "./tracked-boards";
+import { backfillPendingManualStocks } from "./historical-prices";
 import { syncTrackedPrices } from "./prices";
 
 /**
@@ -247,10 +248,15 @@ async function fuseAndSync(
   await writeNarrativeLedgers(days, fusion.ledgerByDay);
 
   if (registryRead.ok) {
-    const extraTrackedStocks = await readActiveCustomBoardStocks({
-      registry: fusion.boardRegistry,
-      latestDate: days[days.length - 1].date,
-    });
+    // 1) 先落库当日板块事实，后续 syncAllTrackedBoardStocks 才能读到当日新增成员
+    await writeBoardRegistry(fusion.boardRegistry);
+    await writeBoardStocks(fusion.boardStocks);
+    // 2) 把系统新增成员同步到用户跟踪股票表（已结束跟踪的板块不接收）
+    await syncAllTrackedBoardStocks();
+    // 3) 重试待回补历史行情的手动股票
+    await backfillPendingManualStocks();
+    // 4) 读取全部未结束跟踪板块的 active 股票（含原板块已结束、手动股票）
+    const extraTrackedStocks = await readAllTrackedBoardStocks();
     const synced = await syncTrackedPrices({
       latestDate: days[days.length - 1].date,
       boardStocks: fusion.boardStocks,
@@ -260,18 +266,18 @@ async function fuseAndSync(
       extraStocks: extraTrackedStocks,
     });
     if (synced.prices.length > 0) {
-      // 用补齐后的每日行情重新推演生命周期（龙头回撤 50% → 结束跟踪）
+      // 用补齐后的每日行情重新推演生命周期（龙头回撤 50% → 结束跟踪），再二次写回
       fusion = buildConceptFusion({
         days,
         poolsByDay,
         registry: registryRead.registry,
         stockPricesByDay: synced.merged,
       });
+      await writeBoardRegistry(fusion.boardRegistry);
+      await writeBoardStocks(fusion.boardStocks);
+      await syncAllTrackedBoardStocks();
     }
-    await writeBoardRegistry(fusion.boardRegistry);
-    await writeBoardStocks(fusion.boardStocks);
     await writeStockDailyPrices(synced.prices);
-    await syncAllCustomBoardMemberStocks();
   }
 
   return {

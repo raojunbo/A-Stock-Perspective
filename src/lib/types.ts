@@ -68,9 +68,6 @@ export const RECOGNITION_VALUES = [
 
 export type Recognition = (typeof RECOGNITION_VALUES)[number];
 
-/** 用户手动取消标签时入库的占位值：显式覆盖系统自动标记，表示「无辨识度」 */
-export const CLEARED_RECOGNITION_MARK = "无";
-
 /** 旧版标记值兼容映射：历史数据折算到新类型（「其他」视为无标记） */
 const LEGACY_RECOGNITION_MAP: Record<string, Recognition> = {
   龙头: "板块龙",
@@ -210,4 +207,37 @@ export type MarketSnapshot = {
   boardMeta?: Record<string, BoardMetaSummary>;
   /** 每日行情价格（用于生命周期回撤计算，不写入 fusion.json） */
   stockPricesByDay?: Record<string, Record<string, StockDailyPrice>>;
+};
+
+/** 用户跟踪板块（user_tracked_boards 一行） */
+export type TrackedBoard = {
+  id: string;
+  /** 直接等于 id（UUID），跟踪页内部统一作为 boardKey */
+  boardKey: string;
+  sourceBoardKey: string;
+  sourceName: string;
+  sourceStartDate: string;
+  sourceGroupedDate: string;
+  sourceEndDate: string | null;
+  name: string;
+  status: "active" | "ended";
+  endedAt: string | null;
+  pinnedAt: string | null;
+  isMainline: boolean;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** 用户跟踪板块内的股票（user_tracked_board_stocks 一行） */
+export type TrackedBoardStock = {
+  trackedBoardId: string;
+  thscode: string;
+  name: string;
+  ticker: string;
+  joinedDate: string;
+  source: "auto" | "manual";
+  status: "active" | "removed";
+  removedAt: string | null;
+  historyStartDate: string | null;
+  historyBackfilledAt: string | null;
 };
