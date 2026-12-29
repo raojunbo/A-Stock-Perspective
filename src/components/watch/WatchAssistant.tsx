@@ -369,7 +369,7 @@ export function WatchAssistant({
           <div className="flex flex-col gap-2">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <label className="flex flex-col gap-1 text-xs text-inkMuted">
-                标的别名
+                标的别名（主项 · 事项）
                 <input
                   type="text"
                   value={stockAlias}
@@ -378,7 +378,7 @@ export function WatchAssistant({
                 />
               </label>
               <label className="flex flex-col gap-1 text-xs text-inkMuted">
-                板块别名
+                板块别名（子项）
                 <input
                   type="text"
                   value={boardAlias}
@@ -388,7 +388,7 @@ export function WatchAssistant({
               </label>
             </div>
             <p className="text-[11px] text-inkDim">
-              别名仅显示在小窗中，建议不要填写股票或板块真实名称。已选：
+              主项（事项）代表最关注的票或计划的龙头票，子项代表该板块其他票的情况；别名仅显示在小窗中，建议不要填写股票或板块真实名称。已选：
               {selectedOption.stockName}（{selectedOption.boardLabel}）
             </p>
           </div>

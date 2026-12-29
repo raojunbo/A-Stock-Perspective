@@ -10,6 +10,7 @@ const NAV_ITEMS = [
   { href: "/workbench/echelon", label: "周期演变", description: "个股跨日追踪" },
   { href: "/workbench/watch", label: "盯盘助手", description: "摸鱼盯盘小窗" },
   { href: "/workbench/narratives", label: "分词台账", description: "涨停原因拆词明细" },
+  { href: "/workbench/notes", label: "复盘笔记", description: "每日复盘文章与导出" },
   { href: "/workbench/docs", label: "文档", description: "开发计划与说明" },
   { href: "/workbench/api-test", label: "接口测试", description: "同花顺数据调试" },
 ];

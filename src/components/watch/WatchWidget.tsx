@@ -89,6 +89,21 @@ const styles: Record<string, CSSProperties> = {
     border: "1.5px solid #c3b89c",
     boxSizing: "border-box",
   },
+  mainLabel: {
+    fontWeight: 500,
+  },
+  subRow: {
+    fontSize: 12,
+    lineHeight: "16px",
+  },
+  subLabel: {
+    paddingLeft: 15,
+  },
+  subCircle: {
+    width: 7,
+    height: 7,
+    border: "1.5px solid #cfc4a8",
+  },
   value: {
     display: "flex",
     alignItems: "baseline",
@@ -99,6 +114,22 @@ const styles: Record<string, CSSProperties> = {
   price: {
     fontSize: 14,
     fontWeight: 600,
+  },
+  progressTrack: {
+    display: "block",
+    width: 34,
+    height: 4,
+    borderRadius: 2,
+    background: "#e3d9bd",
+    overflow: "hidden",
+    alignSelf: "center",
+    flexShrink: 0,
+  },
+  progressFill: {
+    display: "block",
+    height: "100%",
+    borderRadius: 2,
+    transition: "width 0.3s ease",
   },
   pct: {
     fontSize: 12,
@@ -245,6 +276,10 @@ export function WatchWidget({ session }: { session: WatchSession }) {
   const color = hasQuote ? quoteColor(quote.changePct) : FLAT_COLOR;
   const brief = session.boardBrief;
   const stageLabel = brief ? disguiseStage(brief.stage) : null;
+  const progressPct =
+    quote !== null && quote.changePct !== 0
+      ? Math.min(100, Math.max(4, (Math.abs(quote.changePct) / 10) * 100))
+      : 0;
   const updatedLabel = updatedAt ? formatUpdatedAt(updatedAt) : "";
 
   return (
@@ -256,21 +291,30 @@ export function WatchWidget({ session }: { session: WatchSession }) {
       </div>
 
       <div style={styles.row}>
-        <span style={styles.rowLabel}>
+        <span style={{ ...styles.rowLabel, ...styles.mainLabel }}>
           <span style={styles.circle} aria-hidden />
           <span>{session.stockAlias}</span>
         </span>
         <span style={{ ...styles.value, color }}>
           <span style={styles.price}>{hasQuote ? quote.price.toFixed(2) : "--"}</span>
+          <span style={styles.progressTrack} aria-hidden>
+            <span
+              style={{
+                ...styles.progressFill,
+                width: `${progressPct}%`,
+                background: color,
+              }}
+            />
+          </span>
           <span style={styles.pct}>
             {hasQuote ? formatSignedPct(quote.changePct) : "--"}
           </span>
         </span>
       </div>
 
-      <div style={styles.row}>
-        <span style={styles.rowLabel}>
-          <span style={styles.circle} aria-hidden />
+      <div style={{ ...styles.row, ...styles.subRow }}>
+        <span style={{ ...styles.rowLabel, ...styles.subLabel }}>
+          <span style={{ ...styles.circle, ...styles.subCircle }} aria-hidden />
           <span>{session.boardAlias}</span>
         </span>
         {brief ? (

@@ -80,7 +80,7 @@ export const WATCH_POLL_INTERVAL_MS = 3_000;
 /** 限流/失败后的最大退避间隔 */
 export const WATCH_BACKOFF_MAX_MS = 60_000;
 export const DEFAULT_STOCK_ALIAS = "事项 A";
-export const DEFAULT_BOARD_ALIAS = "项目 1";
+export const DEFAULT_BOARD_ALIAS = "子项 1";
 
 /** 由梯队行构建盯盘可选标的（标的 + 所属板块），按板块、股票名排序 */
 export function buildWatchOptions(input: {
