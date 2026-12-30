@@ -1,11 +1,26 @@
 "use client";
 
-import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
 import { EchelonGrid } from "@/components/EchelonGrid";
+import { BoardMergeDialog, type MergeCandidate } from "@/components/BoardMergeDialog";
 import { SentimentCycleBar } from "@/components/SentimentCycleBar";
 import { TrackedBoardStocksDialog } from "@/components/TrackedBoardStocksDialog";
+import {
+  CUSTOM_BOARDS_STORAGE_KEY,
+  MERGE_STORAGE_KEY,
+  applyBoardMerges,
+  applyCustomBoards,
+  buildCustomBoardStockUnion,
+  createMergeGroupKey,
+  customBoardKey,
+  mergeBoardKey,
+  mergeCustomBoardStocks,
+  normalizeMergeGroups,
+  remapRecognition,
+  type BoardMergeGroup,
+  type CustomBoardStockRecord,
+  type UserCustomBoard,
+} from "@/lib/board-merge";
 import { buildEchelonGrid } from "@/lib/echelon";
 import { buildSnapshotFromBoardData } from "@/lib/board-snapshot";
 import {
@@ -54,6 +69,8 @@ type Props = {
   initialStockOrder: Record<string, string[]>;
   userId: string | null;
   focusBoardId?: string;
+  /** 去板块发现：由 Tabs 容器切到发现 tab */
+  onViewDiscover?: () => void;
 };
 
 type FilterMode = "all" | "recognition";
@@ -101,8 +118,8 @@ export function TrackedBoardsWorkbench({
   initialStockOrder,
   userId,
   focusBoardId,
+  onViewDiscover,
 }: Props) {
-  const router = useRouter();
   const canPersist = Boolean(userId && isSupabaseConfigured());
   const [boards, setBoards] = useState<TrackedBoard[]>(initialBoards);
   const [stocks, setStocks] = useState<TrackedBoardStock[]>(initialStocks);
@@ -111,7 +128,88 @@ export function TrackedBoardsWorkbench({
   const [filter, setFilter] = useState<FilterMode>("all");
   const [showPower, setShowPower] = useState(false);
   const [manageBoardId, setManageBoardId] = useState<string | null>(null);
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [merges, setMerges] = useState<BoardMergeGroup[]>([]);
+  const [customBoards, setCustomBoards] = useState<UserCustomBoard[]>([]);
+  /** 自定义板块的手动股票（成员股票由当前跟踪股票池实时求并集） */
+  const [customBoardStocks, setCustomBoardStocks] = useState<
+    CustomBoardStockRecord[]
+  >([]);
+  const [mergeHydrated, setMergeHydrated] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      const mergeRaw = window.localStorage.getItem(MERGE_STORAGE_KEY);
+      if (mergeRaw) {
+        setMerges(
+          normalizeMergeGroups(JSON.parse(mergeRaw)).filter((item) => !item.permanent)
+        );
+      }
+      const customRaw = window.localStorage.getItem(CUSTOM_BOARDS_STORAGE_KEY);
+      if (customRaw) {
+        const parsed = JSON.parse(customRaw) as {
+          boards?: UserCustomBoard[];
+          stocks?: CustomBoardStockRecord[];
+        };
+        if (Array.isArray(parsed.boards)) {
+          setCustomBoards(
+            parsed.boards
+              .filter(
+                (board) =>
+                  board &&
+                  typeof board.id === "string" &&
+                  typeof board.boardKey === "string" &&
+                  Array.isArray(board.memberBoardKeys) &&
+                  board.memberBoardKeys.length >= 2
+              )
+              .map((board) => ({
+                id: board.id,
+                boardKey: board.boardKey,
+                name: typeof board.name === "string" ? board.name : "",
+                memberBoardKeys: [...new Set(board.memberBoardKeys)],
+                createdAt: board.createdAt ?? new Date().toISOString(),
+                updatedAt: board.updatedAt ?? new Date().toISOString(),
+              }))
+          );
+        }
+        if (Array.isArray(parsed.stocks)) {
+          setCustomBoardStocks(
+            parsed.stocks
+              .filter(
+                (stock) =>
+                  stock &&
+                  typeof stock.boardKey === "string" &&
+                  typeof stock.thscode === "string" &&
+                  stock.source === "manual"
+              )
+              .map((stock) => ({
+                ...stock,
+                ticker: stock.ticker ?? "",
+                joinedDate: stock.joinedDate ?? "",
+                source: "manual" as const,
+              }))
+          );
+        }
+      }
+    } catch {
+      // 本地合并配置损坏时忽略
+    }
+    setMergeHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    if (!mergeHydrated) return;
+    try {
+      window.localStorage.setItem(MERGE_STORAGE_KEY, JSON.stringify(merges));
+      window.localStorage.setItem(
+        CUSTOM_BOARDS_STORAGE_KEY,
+        JSON.stringify({ boards: customBoards, stocks: customBoardStocks })
+      );
+    } catch {
+      // 隐私模式等无法写入时忽略
+    }
+  }, [merges, customBoards, customBoardStocks, mergeHydrated]);
 
   useEffect(() => {
     setPresetId(loadTimeRangePreset());
@@ -136,14 +234,106 @@ export function TrackedBoardsWorkbench({
     [boards, stocks]
   );
 
+  /** 临时合并 = 替换成员跟踪板块；自定义板块（永久合并）= 独立附加板块并保留成员 */
+  const merged = useMemo(
+    () =>
+      applyBoardMerges({
+        registry: view.registry,
+        boardStocks: view.boardStocks,
+        merges,
+      }),
+    [view.registry, view.boardStocks, merges]
+  );
+
+  const resolvedCustomBoardStocks = useMemo(() => {
+    const list: CustomBoardStockRecord[] = [];
+    for (const board of customBoards) {
+      const memberStocks = buildCustomBoardStockUnion({
+        baseBoardStocks: view.boardStocks,
+        memberBoardKeys: board.memberBoardKeys,
+        targetBoardKey: board.boardKey,
+      });
+      const manualStocks = customBoardStocks
+        .filter((stock) => stock.boardKey === board.boardKey)
+        .map((stock) => ({
+          thscode: stock.thscode,
+          name: stock.name,
+          ticker: stock.ticker,
+          joinedDate: stock.joinedDate,
+        }));
+      list.push(
+        ...mergeCustomBoardStocks({
+          memberStocks,
+          manualStocks,
+          targetBoardKey: board.boardKey,
+        })
+      );
+    }
+    return list;
+  }, [customBoards, customBoardStocks, view.boardStocks]);
+
+  const custom = useMemo(
+    () =>
+      applyCustomBoards({
+        baseRegistry: view.registry,
+        registry: merged.registry,
+        boardStocks: merged.boardStocks,
+        customBoards,
+        customBoardStocks: resolvedCustomBoardStocks,
+      }),
+    [view.registry, merged.registry, merged.boardStocks, customBoards, resolvedCustomBoardStocks]
+  );
+
+  const displayGroups = useMemo(
+    () => [...merged.merges, ...Object.values(custom.customByBoardKey)],
+    [merged.merges, custom.customByBoardKey]
+  );
+  const hasMerge = merged.merges.length > 0 || custom.customBoardKeys.length > 0;
+  const viewRegistry = hasMerge ? custom.registry : view.registry;
+  const viewStocks = hasMerge ? custom.boardStocks : view.boardStocks;
+  // 成员板块上的辨识度标记映射到合并后的行：临时合并替换成员；自定义板块（永久合并）与成员共存，两边都显示
+  const viewMarks = useMemo(() => {
+    const aliasByBoardKey = { ...merged.aliasByBoardKey };
+    for (const board of customBoards) {
+      for (const key of board.memberBoardKeys) {
+        if (!(key in aliasByBoardKey)) aliasByBoardKey[key] = board.boardKey;
+      }
+    }
+    return Object.keys(aliasByBoardKey).length > 0
+      ? remapRecognition(initialMarks, aliasByBoardKey)
+      : initialMarks;
+  }, [merged.aliasByBoardKey, customBoards, initialMarks]);
+
+  /** 合并板块的行（`${boardKey}|${thscode}`）-> 包含该股票的成员跟踪板块 id：合并板块里右键标记时写回成员 */
+  const markTargetsByRow = useMemo(() => {
+    const targets: Record<string, string[]> = {};
+    const add = (viewKey: string, boardId: string, thscode: string) => {
+      const rowId = `${viewKey}|${thscode}`;
+      const list = targets[rowId] ?? (targets[rowId] = []);
+      if (!list.includes(boardId)) list.push(boardId);
+    };
+    for (const stock of stocks) {
+      if (stock.status !== "active") continue;
+      const { trackedBoardId, thscode } = stock;
+      const mergeKey = merged.aliasByBoardKey[trackedBoardId];
+      if (mergeKey) add(mergeKey, trackedBoardId, thscode);
+      for (const board of customBoards) {
+        if (board.memberBoardKeys.includes(trackedBoardId)) {
+          add(board.boardKey, trackedBoardId, thscode);
+        }
+      }
+    }
+    return targets;
+  }, [stocks, merged.aliasByBoardKey, customBoards]);
+
   const snapshot = useMemo(
     () =>
       buildSnapshotFromBoardData({
-        registry: view.registry,
-        boardStocks: view.boardStocks,
+        registry: viewRegistry,
+        boardStocks: viewStocks,
         stockPricesByDay,
       }),
-    [view.registry, view.boardStocks, stockPricesByDay]
+    [viewRegistry, viewStocks, stockPricesByDay]
   );
 
   const visibleDays = useMemo(
@@ -153,7 +343,7 @@ export function TrackedBoardsWorkbench({
 
   const lifecycles = useMemo<ThemeLifecycle[]>(
     () =>
-      Object.values(view.registry)
+      Object.values(viewRegistry)
         .map((record) => ({
           reason: record.boardKey,
           status: (record.endDate ? "ended" : "active") as "active" | "ended",
@@ -161,7 +351,7 @@ export function TrackedBoardsWorkbench({
           endDate: record.endDate ?? undefined,
         }))
         .sort((a, b) => a.startDate.localeCompare(b.startDate)),
-    [view.registry]
+    [viewRegistry]
   );
 
   const fullGrid = useMemo(
@@ -171,11 +361,11 @@ export function TrackedBoardsWorkbench({
         limitUpByDay: snapshot.limitUpByDay,
         limitDownByDay: snapshot.limitDownByDay,
         extraQuotesByDay: snapshot.extraQuotesByDay,
-        boardStocks: view.boardStocks,
-        boardRegistry: view.registry,
+        boardStocks: viewStocks,
+        boardRegistry: viewRegistry,
         stockPricesByDay,
       }),
-    [snapshot, view.boardStocks, view.registry, stockPricesByDay]
+    [snapshot, viewStocks, viewRegistry, stockPricesByDay]
   );
 
   const gridData = useMemo(() => {
@@ -192,21 +382,112 @@ export function TrackedBoardsWorkbench({
     return { days: visibleDays, rows };
   }, [fullGrid, visibleDays, lifecycles]);
 
-  // 左侧始终展示全部跟踪板块：空板块（无生效股票）也要渲染板块头
-  const visibleEmptyBoardKeys = view.emptyBoardKeys;
-
-  const trackedBoardInfo = useMemo(
-    () => buildTrackedBoardRowInfos(boards, stocks),
-    [boards, stocks]
+  // 左侧始终展示全部跟踪板块：被临时合并吞掉的成员不再单独展示，空板块也要渲染板块头
+  const visibleEmptyBoardKeys = useMemo(
+    () => view.emptyBoardKeys.filter((key) => !merged.aliasByBoardKey[key]),
+    [view.emptyBoardKeys, merged.aliasByBoardKey]
   );
 
-  const manualStockKeys = useMemo(
-    () =>
-      stocks
-        .filter((stock) => stock.status === "active" && stock.source === "manual")
-        .map((stock) => `${stock.trackedBoardId}|${stock.thscode}`),
-    [stocks]
-  );
+  const trackedBoardInfo = useMemo(() => {
+    const base = buildTrackedBoardRowInfos(boards, stocks);
+    const info = { ...base };
+    for (const group of merged.merges) {
+      const key = mergeBoardKey(group.groupKey);
+      const record = viewRegistry[key];
+      if (!record) continue;
+      info[key] = {
+        sourceBoardKey: group.groupKey,
+        sourceName: record.name,
+        sourceStartDate: record.startDate,
+        sourceGroupedDate: record.groupedDates[0] ?? record.startDate,
+        sourceEndDate: record.endDate,
+        status: "active",
+        endedAt: null,
+        pinnedAt: null,
+        createdAt: record.createdAt,
+        autoCount: viewStocks.filter((stock) => stock.boardKey === key).length,
+        manualCount: 0,
+        removedCount: 0,
+      };
+    }
+    for (const board of customBoards) {
+      const record = viewRegistry[board.boardKey];
+      if (!record) continue;
+      info[board.boardKey] = {
+        sourceBoardKey: board.boardKey,
+        sourceName: record.name,
+        sourceStartDate: record.startDate,
+        sourceGroupedDate: record.groupedDates[0] ?? record.startDate,
+        sourceEndDate: record.endDate,
+        status: "active",
+        endedAt: null,
+        pinnedAt: null,
+        createdAt: record.createdAt,
+        autoCount: viewStocks.filter((stock) => stock.boardKey === board.boardKey).length,
+        manualCount: resolvedCustomBoardStocks.filter(
+          (stock) => stock.boardKey === board.boardKey && stock.source === "manual"
+        ).length,
+        removedCount: 0,
+      };
+    }
+    return info;
+  }, [boards, stocks, merged.merges, customBoards, viewRegistry, viewStocks, resolvedCustomBoardStocks]);
+
+  const manualStockKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const stock of stocks) {
+      if (stock.status !== "active" || stock.source !== "manual") continue;
+      keys.add(`${stock.trackedBoardId}|${stock.thscode}`);
+      const alias = merged.aliasByBoardKey[stock.trackedBoardId];
+      if (alias) keys.add(`${alias}|${stock.thscode}`);
+    }
+    return [...keys];
+  }, [stocks, merged.aliasByBoardKey]);
+
+  const groupKeyByBoard = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const merge of merges) {
+      if (merge.permanent) continue;
+      for (const key of merge.boardKeys) map.set(key, merge.groupKey);
+    }
+    return map;
+  }, [merges]);
+
+  const mergeCandidates = useMemo<MergeCandidate[]>(() => {
+    const groupedOf = (board: TrackedBoard) =>
+      board.sourceGroupedDate || board.sourceStartDate;
+    return [...boards]
+      .sort((a, b) => {
+        const groupedA = groupedOf(a);
+        const groupedB = groupedOf(b);
+        return groupedA === groupedB
+          ? a.name.localeCompare(b.name, "zh-Hans-CN")
+          : groupedB.localeCompare(groupedA);
+      })
+      .map((board) => ({
+        boardKey: board.id,
+        name: board.name,
+        startDate: board.sourceStartDate,
+        label: board.name,
+        latestCount: view.activeStocksByBoard[board.id]?.length ?? 0,
+        groupKey: groupKeyByBoard.get(board.id),
+      }));
+  }, [boards, groupKeyByBoard, view.activeStocksByBoard]);
+
+  const mergeBoardLabels = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const board of boards) map[board.id] = board.name;
+    return map;
+  }, [boards]);
+
+  const displayFavorites = useMemo(() => {
+    const pinned = boards.filter((board) => Boolean(board.pinnedAt)).map((board) => board.id);
+    const pinnedSet = new Set(pinned);
+    const extra = merged.merges
+      .filter((group) => group.boardKeys.some((key) => pinnedSet.has(key)))
+      .map((group) => mergeBoardKey(group.groupKey));
+    return [...pinned, ...extra];
+  }, [boards, merged.merges]);
 
   const stockOptions = useMemo(
     () => buildStockOptions(baseBoardStocks),
@@ -412,7 +693,6 @@ export function TrackedBoardsWorkbench({
           ...current.filter((stock) => stock.trackedBoardId !== boardKey),
           ...fetched,
         ]);
-        router.refresh();
       } catch (err) {
         console.warn(
           "[tracked] 恢复跟踪失败：",
@@ -423,7 +703,7 @@ export function TrackedBoardsWorkbench({
         setError("恢复跟踪失败，请稍后重试");
       }
     },
-    [boards, stocks, baseBoardStocks, canPersist, router]
+    [boards, stocks, baseBoardStocks, canPersist]
   );
 
   const togglePinBoard = useCallback(
@@ -598,10 +878,9 @@ export function TrackedBoardsWorkbench({
           err instanceof Error ? err.message : err
         );
       }
-      router.refresh();
       return null;
     },
-    [boards, stocks, canPersist, router]
+    [boards, stocks, canPersist]
   );
 
   const removeStock = useCallback(
@@ -707,10 +986,112 @@ export function TrackedBoardsWorkbench({
       } catch {
         // 失败保留待盘后重试
       }
-      router.refresh();
       return null;
     },
-    [stocks, canPersist, router]
+    [stocks, canPersist]
+  );
+
+  const deleteMerge = useCallback((groupKey: string) => {
+    setMerges((prev) => prev.filter((item) => item.groupKey !== groupKey));
+  }, []);
+
+  const saveMerge = useCallback(
+    (input: { name: string; boardKeys: string[]; replaceGroupKey?: string }) => {
+      const boardKeys = [...new Set(input.boardKeys)];
+      if (boardKeys.length < 2) {
+        if (input.replaceGroupKey) deleteMerge(input.replaceGroupKey);
+        return;
+      }
+      const groupKey = createMergeGroupKey(boardKeys);
+      const earliest = Object.values(view.registry)
+        .filter((record) => boardKeys.includes(record.boardKey))
+        .sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
+      const group: BoardMergeGroup = {
+        groupKey,
+        name: input.name.trim() || earliest?.name || boardKeys[0],
+        boardKeys,
+      };
+      setMerges((prev) => [
+        ...prev.filter(
+          (item) =>
+            item.groupKey !== groupKey && item.groupKey !== input.replaceGroupKey
+        ),
+        group,
+      ]);
+    },
+    [view.registry, deleteMerge]
+  );
+
+  /** 永久合并：临时合并组升级为独立自定义板块（保留成员原跟踪板块） */
+  const makePermanent = useCallback(
+    (groupKey: string) => {
+      const group = merges.find((item) => item.groupKey === groupKey);
+      if (!group) return;
+      const id =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const boardKey = customBoardKey(id);
+      const now = new Date().toISOString();
+      const memberBoardKeys = [...new Set(group.boardKeys)];
+      const earliest = Object.values(view.registry)
+        .filter((record) => memberBoardKeys.includes(record.boardKey))
+        .sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
+      const board: UserCustomBoard = {
+        id,
+        boardKey,
+        name: group.name.trim() || earliest?.name || memberBoardKeys[0],
+        memberBoardKeys,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setMerges((prev) => prev.filter((item) => item.groupKey !== groupKey));
+      setCustomBoards((prev) =>
+        prev.some((item) => item.boardKey === boardKey) ? prev : [...prev, board]
+      );
+    },
+    [merges, view.registry]
+  );
+
+  const updateCustomBoard = useCallback(
+    (input: {
+      id: string;
+      name: string;
+      memberBoardKeys: string[];
+      manualStocks: { thscode: string; name: string; ticker: string; joinedDate: string }[];
+    }) => {
+      const target = customBoards.find((item) => item.id === input.id);
+      if (!target) return;
+      const memberBoardKeys = [...new Set(input.memberBoardKeys)];
+      if (memberBoardKeys.length < 2) return;
+      const earliest = Object.values(view.registry)
+        .filter((record) => memberBoardKeys.includes(record.boardKey))
+        .sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
+      const name = input.name.trim() || earliest?.name || target.name;
+      const now = new Date().toISOString();
+      const manualRecords: CustomBoardStockRecord[] = input.manualStocks.map(
+        (stock) => ({
+          boardKey: target.boardKey,
+          thscode: stock.thscode,
+          name: stock.name,
+          ticker: stock.ticker,
+          joinedDate: stock.joinedDate,
+          source: "manual",
+        })
+      );
+      setCustomBoards((prev) =>
+        prev.map((item) =>
+          item.id === input.id
+            ? { ...item, name, memberBoardKeys, updatedAt: now }
+            : item
+        )
+      );
+      setCustomBoardStocks((prev) => [
+        ...prev.filter((stock) => stock.boardKey !== target.boardKey),
+        ...manualRecords,
+      ]);
+    },
+    [customBoards, view.registry]
   );
 
   const manageBoard = manageBoardId
@@ -765,12 +1146,26 @@ export function TrackedBoardsWorkbench({
             {showPower ? "隐藏" : "显示"}
             周期演变图
           </button>
-          <Link
+          <button
+            type="button"
+            onClick={() => setMergeOpen(true)}
+            aria-haspopup="dialog"
+            title="按自己的理解把多个跟踪板块合成一个：临时合并只影响本人视图，永久合并为独立自定义板块"
+            className="rounded-md border border-line px-2 py-1 text-xs leading-4 text-inkMuted transition-colors hover:text-ink"
+          >
+            合并板块
+            {merged.merges.length > 0 ? `（${merged.merges.length}）` : ""}
+          </button>
+          <a
             href="/workbench/discover"
-            className="rounded-md border border-accent/40 bg-accent/10 px-2 py-1 text-xs leading-4 text-accent hover:bg-accent/15"
+            onClick={(event) => {
+              event.preventDefault();
+              onViewDiscover?.();
+            }}
+            className="rounded-md border border-line px-2 py-1 text-xs leading-4 text-inkMuted transition-colors hover:text-ink"
           >
             去板块发现添加跟踪
-          </Link>
+          </a>
           <span className="text-xs text-inkDim" title="数据来源：同花顺扶摇">
             同花顺 · {latestDate}
           </span>
@@ -807,12 +1202,16 @@ export function TrackedBoardsWorkbench({
           <p className="mt-2 text-[13px] text-inkDim">
             去板块发现点一次「跟踪」，股票池和行情会自动建立。
           </p>
-          <Link
+          <a
             href="/workbench/discover"
+            onClick={(event) => {
+              event.preventDefault();
+              onViewDiscover?.();
+            }}
             className="mt-4 inline-block rounded-md border border-accent/40 bg-accent/10 px-3 py-1.5 text-xs text-accent hover:bg-accent/15"
           >
             去板块发现
-          </Link>
+          </a>
         </div>
       ) : !hasGridContent ? (
         <div className="rounded-lg border border-dashed border-line px-6 py-16 text-center">
@@ -823,6 +1222,17 @@ export function TrackedBoardsWorkbench({
         </div>
       ) : (
         <EchelonGrid
+          key={
+            [
+              ...merges.map((item) => item.groupKey),
+              ...customBoards.map(
+                (item) =>
+                  `${item.id}:${item.name}:${item.memberBoardKeys.join(",")}`
+              ),
+            ]
+              .sort()
+              .join(";") || "none"
+          }
           mode="tracked"
           personalEnabled
           data={gridData}
@@ -830,15 +1240,15 @@ export function TrackedBoardsWorkbench({
           boardMeta={snapshot.boardMeta}
           filter={filter}
           showPower={showPower}
-          initialMarks={initialMarks}
+          initialMarks={viewMarks}
           marksUserId={userId}
-          initialFavorites={boards
-            .filter((board) => Boolean(board.pinnedAt))
-            .map((board) => board.id)}
+          initialFavorites={displayFavorites}
           initialStockOrder={initialStockOrder}
           initialStages={initialStages}
+          merges={displayGroups}
+          markTargetsByRow={markTargetsByRow}
           stockPricesByDay={stockPricesByDay}
-          keyboardEnabled={!manageBoard}
+          keyboardEnabled={!manageBoard && !mergeOpen}
           trackedBoardInfo={trackedBoardInfo}
           emptyBoardKeys={visibleEmptyBoardKeys}
           manualStockKeys={manualStockKeys}
@@ -864,6 +1274,23 @@ export function TrackedBoardsWorkbench({
           onRemoveStock={(thscode) => removeStock(manageBoard.id, thscode)}
           onRestoreStock={(thscode) => restoreStock(manageBoard.id, thscode)}
           onRenameBoard={(name) => renameBoard(manageBoard.id, name)}
+        />
+      ) : null}
+
+      {mergeOpen ? (
+        <BoardMergeDialog
+          merges={merges}
+          customBoards={customBoards}
+          customBoardStocks={resolvedCustomBoardStocks}
+          stockOptions={stockOptions}
+          latestTradeDate={latestDate}
+          candidates={mergeCandidates}
+          boardLabels={mergeBoardLabels}
+          onClose={() => setMergeOpen(false)}
+          onSubmit={saveMerge}
+          onDelete={deleteMerge}
+          onMakePermanent={makePermanent}
+          onUpdateCustomBoard={updateCustomBoard}
         />
       ) : null}
     </div>

@@ -830,3 +830,81 @@ $$;
 
 revoke all on function public.sync_all_tracked_board_stocks() from public;
 grant execute on function public.sync_all_tracked_board_stocks() to service_role;
+
+-- ----------------------------------------------------------------------------
+-- 用户能力开通表：一行 = 某用户拥有某项能力。目前只有 cloud_notes（云端复盘笔记），
+-- 拥有该行的用户即具备云端编辑能力；未来 VIP 开通时直接为用户插入对应行即可，无需改表。
+-- 用户只能读自己的能力行，开通 / 收回由管理员在 SQL 编辑器或 service_role 完成。
+-- ----------------------------------------------------------------------------
+
+create table if not exists public.user_capabilities (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  capability text not null,           -- 能力名，如 'cloud_notes'
+  note text not null default '',      -- 开通备注，可选
+  granted_at timestamptz not null default now(),
+  primary key (user_id, capability)
+);
+
+alter table public.user_capabilities enable row level security;
+
+drop policy if exists "user_capabilities_select_own" on public.user_capabilities;
+create policy "user_capabilities_select_own" on public.user_capabilities
+  for select using (auth.uid() = user_id);
+
+grant select on public.user_capabilities to authenticated;
+grant all on public.user_capabilities to service_role;
+
+-- 为指定账号开通云端笔记（把邮箱换成目标账号后执行）：
+-- insert into public.user_capabilities (user_id, capability)
+-- select id, 'cloud_notes' from auth.users where email = 'you@example.com'
+-- on conflict (user_id, capability) do nothing;
+
+-- ----------------------------------------------------------------------------
+-- 用户复盘笔记：每个用户每个 Asia/Shanghai 自然日一篇 Markdown 笔记
+-- 只有开通 cloud_notes 能力的用户可以写入；普通用户的笔记只保存在浏览器本地
+-- ----------------------------------------------------------------------------
+
+create table if not exists public.user_daily_notes (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  note_date date not null,              -- Asia/Shanghai 自然日 YYYY-MM-DD
+  content text not null default '',     -- Markdown 正文（图片以 base64 内嵌）
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, note_date)
+);
+
+alter table public.user_daily_notes enable row level security;
+
+drop policy if exists "user_daily_notes_select_own" on public.user_daily_notes;
+create policy "user_daily_notes_select_own" on public.user_daily_notes
+  for select using (auth.uid() = user_id);
+drop policy if exists "user_daily_notes_insert_own" on public.user_daily_notes;
+create policy "user_daily_notes_insert_own" on public.user_daily_notes
+  for insert with check (
+    auth.uid() = user_id
+    and exists (
+      select 1 from public.user_capabilities c
+      where c.user_id = auth.uid() and c.capability = 'cloud_notes'
+    )
+  );
+drop policy if exists "user_daily_notes_update_own" on public.user_daily_notes;
+create policy "user_daily_notes_update_own" on public.user_daily_notes
+  for update using (
+    auth.uid() = user_id
+    and exists (
+      select 1 from public.user_capabilities c
+      where c.user_id = auth.uid() and c.capability = 'cloud_notes'
+    )
+  ) with check (
+    auth.uid() = user_id
+    and exists (
+      select 1 from public.user_capabilities c
+      where c.user_id = auth.uid() and c.capability = 'cloud_notes'
+    )
+  );
+drop policy if exists "user_daily_notes_delete_own" on public.user_daily_notes;
+create policy "user_daily_notes_delete_own" on public.user_daily_notes
+  for delete using (auth.uid() = user_id);
+
+grant select, insert, update, delete on public.user_daily_notes to authenticated;
+grant all on public.user_daily_notes to service_role;

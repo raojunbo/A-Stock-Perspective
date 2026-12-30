@@ -3,20 +3,45 @@
 import { useEffect, useMemo, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import {
-  DEFAULT_BOARD_ALIAS,
-  DEFAULT_STOCK_ALIAS,
   WATCH_POLL_INTERVAL_MS,
-  WATCH_STORAGE_KEY,
+  WATCH_SELECTION_STORAGE_KEY,
   WATCH_STYLE_OPTIONS,
   WATCH_STYLE_STORAGE_KEY,
+  WATCH_WIDGET_WIDTH,
+  buildWatchGroups,
+  buildWatchRows,
   isSupportedWatchStyle,
-  type SavedWatchTarget,
-  type WatchOption,
+  normalizeWatchSelection,
+  stockSelectionKey,
+  watchWidgetHeight,
+  type WatchBoardGroup,
+  type WatchRow,
+  type WatchSelection,
   type WatchSession,
   type WatchStyle,
   type WatchStyleOption,
 } from "@/lib/watch/watch";
+import {
+  CUSTOM_BOARDS_STORAGE_KEY,
+  MERGE_STORAGE_KEY,
+  normalizeMergeGroups,
+  type BoardMergeGroup,
+  type CustomBoardStockRecord,
+  type UserCustomBoard,
+} from "@/lib/board-merge";
+import { loadLocalTrackedState } from "@/lib/tracked-boards";
+import { switchWorkbenchTab } from "@/lib/workbench-tabs";
+import { isSupabaseConfigured } from "@/lib/supabase/config";
+import { normalizeRecognition } from "@/lib/types";
+import type {
+  Recognition,
+  TrackedBoard,
+  TrackedBoardStock,
+} from "@/lib/types";
 import { WatchWidget } from "@/components/watch/WatchWidget";
+
+/** 本地模式下的辨识度标记存储键（与板块跟踪页 EchelonGrid 一致） */
+const LOCAL_RECOGNITION_STORAGE_KEY = "echelon-recognition-v1";
 
 type DocumentPictureInPicture = {
   window: Window | null;
@@ -26,105 +51,297 @@ type WindowWithPip = Window & {
   documentPictureInPicture?: DocumentPictureInPicture;
 };
 
+type Props = {
+  trackedBoards: TrackedBoard[];
+  trackedStocks: TrackedBoardStock[];
+  stockPricesByDay: Parameters<typeof buildWatchGroups>[0]["stockPricesByDay"];
+  /** 板块跟踪的辨识度标记（龙头等），用于小窗黄色圆圈 */
+  initialMarks?: Record<string, Recognition>;
+  /** 当前登录用户 id；无用户时降级为读本地跟踪数据 */
+  userId: string | null;
+  latestDate: string;
+};
+
+const EMPTY_SELECTION: WatchSelection = { boards: [], stocks: [] };
+
 /** 画中画小窗及其 React Root 挂在模块级：切换左侧 tab 时不关闭小窗 */
 let pipWindow: Window | null = null;
 let pipRoot: Root | null = null;
 
-function optionKey(option: { boardKey: string; thscode: string }): string {
-  return `${option.boardKey}|${option.thscode}`;
-}
-
-function readSavedTarget(): SavedWatchTarget | null {
+/** 按内容区所需高度调整画中画窗口：resizeTo 按外框尺寸算，需要补上标题栏/边框占用，避免行被裁掉 */
+function resizePipWindow(win: Window, rows: WatchRow[]) {
+  const contentHeight = watchWidgetHeight(rows);
   try {
-    const raw = window.localStorage.getItem(WATCH_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<SavedWatchTarget>;
-    if (
-      typeof parsed.thscode !== "string" ||
-      typeof parsed.boardKey !== "string"
-    ) {
-      return null;
-    }
-    return {
-      thscode: parsed.thscode,
-      boardKey: parsed.boardKey,
-      stockAlias:
-        typeof parsed.stockAlias === "string" && parsed.stockAlias
-          ? parsed.stockAlias
-          : DEFAULT_STOCK_ALIAS,
-      boardAlias:
-        typeof parsed.boardAlias === "string" && parsed.boardAlias
-          ? parsed.boardAlias
-          : DEFAULT_BOARD_ALIAS,
-    };
+    const chromeHeight = Math.max(0, (win.outerHeight ?? 0) - (win.innerHeight ?? 0));
+    const chromeWidth = Math.max(0, (win.outerWidth ?? 0) - (win.innerWidth ?? 0));
+    win.resizeTo(WATCH_WIDGET_WIDTH + chromeWidth, contentHeight + chromeHeight);
   } catch {
-    return null;
+    // 无法调整尺寸时忽略
   }
 }
 
 export function WatchAssistant({
-  options,
+  trackedBoards,
+  trackedStocks,
+  stockPricesByDay,
+  initialMarks,
+  userId,
   latestDate,
-}: {
-  options: WatchOption[];
-  latestDate: string;
-}) {
+}: Props) {
+  const canPersist = Boolean(userId && isSupabaseConfigured());
+  const [boards, setBoards] = useState<TrackedBoard[]>(trackedBoards);
+  const [stocks, setStocks] = useState<TrackedBoardStock[]>(trackedStocks);
+  const [marks, setMarks] = useState<Record<string, Recognition>>(
+    initialMarks ?? {}
+  );
+  const [localHydrated, setLocalHydrated] = useState(false);
+  /** 与板块跟踪页一致的用户视角：临时合并组、自定义板块（永久合并）与手动股票 */
+  const [merges, setMerges] = useState<BoardMergeGroup[]>([]);
+  const [customBoards, setCustomBoards] = useState<UserCustomBoard[]>([]);
+  const [customBoardStocks, setCustomBoardStocks] = useState<
+    CustomBoardStockRecord[]
+  >([]);
   const [style, setStyle] = useState<WatchStyle>("todo");
   const [search, setSearch] = useState("");
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [stockAlias, setStockAlias] = useState(DEFAULT_STOCK_ALIAS);
-  const [boardAlias, setBoardAlias] = useState(DEFAULT_BOARD_ALIAS);
+  const [selection, setSelection] = useState<WatchSelection>(EMPTY_SELECTION);
+  const [selectionHydrated, setSelectionHydrated] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pipOpen, setPipOpen] = useState(false);
+  const [pipSupported, setPipSupported] = useState(false);
 
   useEffect(() => {
     try {
       const raw = window.localStorage.getItem(WATCH_STYLE_STORAGE_KEY);
       if (isSupportedWatchStyle(raw)) setStyle(raw);
+      const selectionRaw = window.localStorage.getItem(WATCH_SELECTION_STORAGE_KEY);
+      if (selectionRaw) {
+        setSelection(normalizeWatchSelection(JSON.parse(selectionRaw)));
+      }
     } catch {
       // 隐私模式等无法读取时忽略
     }
+    setSelectionHydrated(true);
+    setPipSupported(Boolean((window as WindowWithPip).documentPictureInPicture));
     if (pipWindow && !pipWindow.closed) setPipOpen(true);
   }, []);
 
   useEffect(() => {
-    setError(null);
-    const saved = readSavedTarget();
-    const matched = saved
-      ? options.find(
-          (option) =>
-            option.thscode === saved.thscode && option.boardKey === saved.boardKey
-        )
-      : undefined;
-    if (saved && matched) {
-      setSelectedKey(optionKey(matched));
-      setStockAlias(saved.stockAlias);
-      setBoardAlias(saved.boardAlias);
-    } else {
-      setSelectedKey(null);
-      setStockAlias(DEFAULT_STOCK_ALIAS);
-      setBoardAlias(DEFAULT_BOARD_ALIAS);
+    if (!selectionHydrated) return;
+    try {
+      window.localStorage.setItem(
+        WATCH_SELECTION_STORAGE_KEY,
+        JSON.stringify(selection)
+      );
+    } catch {
+      // 隐私模式等无法写入时忽略
     }
-  }, [options]);
+  }, [selection, selectionHydrated]);
 
-  const filteredOptions = useMemo(() => {
-    const keyword = search.trim().toLowerCase();
-    if (!keyword) return options;
-    return options.filter((option) =>
-      [option.stockName, option.thscode, option.ticker, option.boardLabel].some(
-        (field) => field.toLowerCase().includes(keyword)
-      )
-    );
-  }, [options, search]);
+  useEffect(() => {
+    if (canPersist || localHydrated) return;
+    const local = loadLocalTrackedState();
+    setBoards(local.boards);
+    setStocks(local.stocks);
+    // 本地模式：辨识度标记也存 localStorage，用于区分小窗里的龙头圆圈
+    try {
+      const raw = window.localStorage.getItem(LOCAL_RECOGNITION_STORAGE_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          const restored: Record<string, Recognition> = {};
+          for (const [rowId, value] of Object.entries(
+            parsed as Record<string, unknown>
+          )) {
+            const mark = normalizeRecognition(value);
+            if (mark) restored[rowId] = mark;
+          }
+          setMarks((prev) => ({ ...restored, ...prev }));
+        }
+      }
+    } catch {
+      // 本地标记损坏时忽略
+    }
+    setLocalHydrated(true);
+  }, [canPersist, localHydrated]);
 
-  const selectedOption = useMemo(
-    () => options.find((option) => optionKey(option) === selectedKey) ?? null,
-    [options, selectedKey]
+  // 读取板块跟踪页保存的合并配置（同一浏览器共享），让盯盘按用户合并后的板块视角展示
+  useEffect(() => {
+    try {
+      const mergeRaw = window.localStorage.getItem(MERGE_STORAGE_KEY);
+      if (mergeRaw) {
+        setMerges(
+          normalizeMergeGroups(JSON.parse(mergeRaw)).filter(
+            (item) => !item.permanent
+          )
+        );
+      }
+      const customRaw = window.localStorage.getItem(CUSTOM_BOARDS_STORAGE_KEY);
+      if (customRaw) {
+        const parsed = JSON.parse(customRaw) as {
+          boards?: UserCustomBoard[];
+          stocks?: CustomBoardStockRecord[];
+        };
+        if (Array.isArray(parsed.boards)) {
+          setCustomBoards(
+            parsed.boards
+              .filter(
+                (board) =>
+                  board &&
+                  typeof board.id === "string" &&
+                  typeof board.boardKey === "string" &&
+                  Array.isArray(board.memberBoardKeys) &&
+                  board.memberBoardKeys.length >= 2
+              )
+              .map((board) => ({
+                id: board.id,
+                boardKey: board.boardKey,
+                name: typeof board.name === "string" ? board.name : "",
+                memberBoardKeys: [...new Set(board.memberBoardKeys)],
+                createdAt: board.createdAt ?? new Date().toISOString(),
+                updatedAt: board.updatedAt ?? new Date().toISOString(),
+              }))
+          );
+        }
+        if (Array.isArray(parsed.stocks)) {
+          setCustomBoardStocks(
+            parsed.stocks
+              .filter(
+                (stock) =>
+                  stock &&
+                  typeof stock.boardKey === "string" &&
+                  typeof stock.thscode === "string" &&
+                  stock.source === "manual"
+              )
+              .map((stock) => ({
+                ...stock,
+                ticker: stock.ticker ?? "",
+                joinedDate: stock.joinedDate ?? "",
+                source: "manual" as const,
+              }))
+          );
+        }
+      }
+    } catch {
+      // 本地合并配置损坏时忽略
+    }
+  }, []);
+
+  const groups = useMemo(
+    () =>
+      buildWatchGroups({
+        trackedBoards: boards,
+        trackedStocks: stocks,
+        stockPricesByDay,
+        merges,
+        customBoards,
+        customBoardStocks,
+        marks,
+      }),
+    [
+      boards,
+      stocks,
+      stockPricesByDay,
+      merges,
+      customBoards,
+      customBoardStocks,
+      marks,
+    ]
   );
 
-  const pipSupported =
-    typeof window !== "undefined" &&
-    Boolean((window as WindowWithPip).documentPictureInPicture);
+  const rows = useMemo(
+    () => buildWatchRows({ groups, selection }),
+    [groups, selection]
+  );
+
+  const session = useMemo<WatchSession>(
+    () => ({
+      origin: typeof window !== "undefined" ? window.location.origin : "",
+      pollIntervalMs: WATCH_POLL_INTERVAL_MS,
+      rows,
+    }),
+    [rows]
+  );
+
+  // 勾选范围变化时同步刷新已打开的小窗（重新打开才需要用户手势，更新内容不需要）
+  useEffect(() => {
+    if (!pipWindow || pipWindow.closed || !pipRoot) return;
+    resizePipWindow(pipWindow, session.rows);
+    pipRoot.render(<WatchWidget session={session} />);
+  }, [session]);
+
+  const filteredGroups = useMemo(() => {
+    const keyword = search.trim().toLowerCase();
+    if (!keyword) return groups;
+    return groups.flatMap((group) => {
+      const boardMatch = group.boardLabel.toLowerCase().includes(keyword);
+      const stocksInGroup = boardMatch
+        ? group.stocks
+        : group.stocks.filter((stock) =>
+            [stock.stockName, stock.ticker, stock.thscode].some((field) =>
+              field.toLowerCase().includes(keyword)
+            )
+          );
+      return boardMatch || stocksInGroup.length > 0
+        ? [{ ...group, stocks: stocksInGroup }]
+        : [];
+    });
+  }, [groups, search]);
+
+  const excludedBoards = useMemo(() => new Set(selection.boards), [selection]);
+  const excludedStocks = useMemo(() => new Set(selection.stocks), [selection]);
+
+  /** 板块行的三态：全部（板块与所有股票都已勾选）/ 部分 / 全不选 */
+  const boardState = (group: WatchBoardGroup) => {
+    const boardIncluded = !excludedBoards.has(group.boardKey);
+    const includedStocks = group.stocks.filter(
+      (stock) => !excludedStocks.has(stockSelectionKey(group.boardKey, stock.thscode))
+    ).length;
+    return {
+      all: boardIncluded && includedStocks === group.stocks.length,
+      none: !boardIncluded && includedStocks === 0,
+    };
+  };
+
+  const toggleBoard = (group: WatchBoardGroup) => {
+    const { all } = boardState(group);
+    const keys = group.stocks.map((stock) =>
+      stockSelectionKey(group.boardKey, stock.thscode)
+    );
+    setSelection((prev) => {
+      if (all) {
+        return {
+          boards: [...prev.boards.filter((key) => key !== group.boardKey), group.boardKey],
+          stocks: [...new Set([...prev.stocks, ...keys])],
+        };
+      }
+      return {
+        boards: prev.boards.filter((key) => key !== group.boardKey),
+        stocks: prev.stocks.filter((key) => !keys.includes(key)),
+      };
+    });
+  };
+
+  const toggleStock = (boardKey: string, thscode: string) => {
+    const key = stockSelectionKey(boardKey, thscode);
+    setSelection((prev) => {
+      if (prev.stocks.includes(key)) {
+        return { ...prev, stocks: prev.stocks.filter((item) => item !== key) };
+      }
+      // 勾选股票时自动恢复其所属板块（板块被取消勾选时其任务整体隐藏）
+      return {
+        boards: prev.boards.filter((item) => item !== boardKey),
+        stocks: [...prev.stocks, key],
+      };
+    });
+  };
+
+  const unselectAll = () =>
+    setSelection({
+      boards: groups.map((group) => group.boardKey),
+      stocks: groups.flatMap((group) =>
+        group.stocks.map((stock) => stockSelectionKey(group.boardKey, stock.thscode))
+      ),
+    });
 
   const chooseStyle = (option: WatchStyleOption) => {
     if (!option.supported) return;
@@ -136,63 +353,17 @@ export function WatchAssistant({
     }
   };
 
-  const handleSelect = (option: WatchOption) => {
-    setSelectedKey(optionKey(option));
-    const saved = readSavedTarget();
-    if (
-      saved &&
-      saved.thscode === option.thscode &&
-      saved.boardKey === option.boardKey
-    ) {
-      setStockAlias(saved.stockAlias);
-      setBoardAlias(saved.boardAlias);
-    } else {
-      setStockAlias(DEFAULT_STOCK_ALIAS);
-      setBoardAlias(DEFAULT_BOARD_ALIAS);
-    }
-  };
-
   const handleConfirm = () => {
-    const option = selectedOption;
-    if (!option) return;
-    const trimmedStockAlias = stockAlias.trim();
-    const trimmedBoardAlias = boardAlias.trim();
-    if (!trimmedStockAlias || !trimmedBoardAlias) return;
-
-    const session: WatchSession = {
-      origin: window.location.origin,
-      thscode: option.thscode,
-      stockAlias: trimmedStockAlias,
-      boardAlias: trimmedBoardAlias,
-      pollIntervalMs: WATCH_POLL_INTERVAL_MS,
-      initialQuote:
-        option.initialPrice !== null && option.initialChangePct !== null
-          ? { price: option.initialPrice, changePct: option.initialChangePct }
-          : null,
-      boardBrief: option.boardBrief,
-    };
-
-    try {
-      window.localStorage.setItem(
-        WATCH_STORAGE_KEY,
-        JSON.stringify({
-          thscode: option.thscode,
-          boardKey: option.boardKey,
-          stockAlias: trimmedStockAlias,
-          boardAlias: trimmedBoardAlias,
-        } satisfies SavedWatchTarget)
-      );
-    } catch {
-      // 隐私模式等无法写入时忽略
-    }
+    if (rows.length === 0) return;
+    setError(null);
 
     const existingWindow = pipWindow;
     const existingRoot = pipRoot;
     if (existingWindow && !existingWindow.closed && existingRoot) {
       existingRoot.render(<WatchWidget session={session} />);
+      resizePipWindow(existingWindow, rows);
       existingWindow.focus();
       setPipOpen(true);
-      setError(null);
       return;
     }
 
@@ -205,7 +376,10 @@ export function WatchAssistant({
     let request: Promise<Window>;
     try {
       // 必须在用户点击的同步执行路径里调用，保留用户手势
-      request = pip.requestWindow({ width: 280, height: 132 });
+      request = pip.requestWindow({
+        width: WATCH_WIDGET_WIDTH,
+        height: watchWidgetHeight(rows) + 72,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "打开小窗失败");
       return;
@@ -216,7 +390,7 @@ export function WatchAssistant({
         win.document.title = "今日待办";
         win.document.documentElement.lang = "zh-CN";
         win.document.body.style.cssText =
-          "margin:0;height:100vh;overflow:hidden;background:#f6f1df";
+          "margin:0;height:100vh;overflow:hidden;background:#1c1c1e";
         const container = win.document.createElement("div");
         container.style.cssText = "height:100vh;width:100vw;overflow:hidden";
         win.document.body.appendChild(container);
@@ -224,6 +398,7 @@ export function WatchAssistant({
         root.render(<WatchWidget session={session} />);
         pipWindow = win;
         pipRoot = root;
+        resizePipWindow(win, rows);
         setPipOpen(true);
         setError(null);
         win.addEventListener(
@@ -250,18 +425,16 @@ export function WatchAssistant({
       });
   };
 
-  const confirmDisabled =
-    !selectedOption ||
-    !stockAlias.trim() ||
-    !boardAlias.trim() ||
-    !pipSupported;
+  const selectedStockCount = rows.filter((row) => row.kind === "stock").length;
+  const selectedBoardCount = rows.length - selectedStockCount;
+  const confirmDisabled = rows.length === 0 || !pipSupported;
 
   return (
     <section className="mx-auto flex w-full max-w-3xl flex-col gap-4">
       <header className="flex flex-col gap-1">
         <h1 className="text-base font-semibold text-ink">盯盘助手</h1>
         <p className="text-xs leading-5 text-inkDim">
-          摸鱼盯盘已迁移到本页：选择助手风格与标的，即可打开伪装成待办便签的画中画小窗。
+          自动盯盘「板块跟踪」里的板块与股票：板块代表一件事、股票代表拆分的任务，小窗用板块名与股票名做任务化混淆；勾选要盯的范围，即可打开伪装成待办便签的画中画小窗。
         </p>
       </header>
 
@@ -314,85 +487,122 @@ export function WatchAssistant({
       </div>
 
       <div className="flex min-h-0 flex-col gap-3 rounded-lg border border-line bg-canvas p-4">
-        <h2 className="text-sm font-medium text-ink">标的与别名</h2>
-        <p className="text-xs leading-5 text-inkMuted">
-          选择标的和它当前所属板块；小窗只显示别名和数字，不含股票名称与行情字样。标的现价在交易时段每
-          3 秒刷新（接口限流时自动退避），非交易时段仅打开时取一次；板块为最新盘后简略数据
-          {latestDate ? `（${latestDate}）` : ""}。
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-col gap-0.5">
+            <h2 className="text-sm font-medium text-ink">自动盯盘范围</h2>
+            <p className="text-xs leading-5 text-inkMuted">
+              来自「板块跟踪」的板块与股票，与跟踪页同一视角（临时合并、自定义板块均按用户合并后的板块展示），默认全部勾选；小窗中板块用「跟进 + 板块名」伪装成待办事项、股票用「股票名 + 对接/整理…」伪装成任务，取消勾选的板块会连同其股票一起停止盯盘。
+              小窗只显示别名和数字，股票现价在交易时段每 3 秒刷新（接口限流时自动退避），板块为最新盘后简略数据
+              {latestDate ? `（${latestDate}）` : ""}。
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="text-[11px] text-inkDim">
+              已勾选 {selectedStockCount} 只股票 · {selectedBoardCount} 个板块
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelection(EMPTY_SELECTION)}
+              className="rounded-md border border-line px-2 py-1 text-xs leading-4 text-inkMuted transition-colors hover:bg-surface"
+            >
+              全选
+            </button>
+            <button
+              type="button"
+              onClick={unselectAll}
+              className="rounded-md border border-line px-2 py-1 text-xs leading-4 text-inkMuted transition-colors hover:bg-surface"
+            >
+              取消全部
+            </button>
+          </div>
+        </div>
 
         <input
           type="text"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
-          placeholder="搜索标的名称 / 代码 / 所属板块"
+          placeholder="搜索板块 / 股票名称 / 代码"
           className="rounded-md border border-line bg-surface px-2 py-1.5 text-xs text-ink outline-none placeholder:text-inkDim focus:border-accent/50"
         />
 
-        <div className="max-h-72 overflow-y-auto rounded-md border border-line">
-          {filteredOptions.length === 0 ? (
+        <div className="max-h-96 overflow-y-auto rounded-md border border-line">
+          {groups.length === 0 ? (
             <p className="px-3 py-6 text-center text-xs text-inkDim">
-              {options.length === 0 ? "当前视图没有可选标的" : "没有匹配的标的"}
+              暂无正在跟踪的板块，请先到
+              <a
+                href="/workbench/tracked"
+                onClick={(event) => {
+                  event.preventDefault();
+                  switchWorkbenchTab({ tab: "tracked" });
+                }}
+                className="mx-1 text-accent underline-offset-2 hover:underline"
+              >
+                板块跟踪
+              </a>
+              添加
             </p>
+          ) : filteredGroups.length === 0 ? (
+            <p className="px-3 py-6 text-center text-xs text-inkDim">没有匹配的板块或股票</p>
           ) : (
             <ul className="divide-y divide-line/60">
-              {filteredOptions.map((option) => {
-                const key = optionKey(option);
-                const active = key === selectedKey;
+              {filteredGroups.map((group) => {
+                const state = boardState(group);
+                const includedCount = group.stocks.filter(
+                  (stock) =>
+                    !excludedStocks.has(stockSelectionKey(group.boardKey, stock.thscode))
+                ).length;
+                const brief = group.boardBrief;
                 return (
-                  <li key={key}>
-                    <button
-                      type="button"
-                      onClick={() => handleSelect(option)}
-                      className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors ${
-                        active
-                          ? "bg-accent/10 text-accent"
-                          : "text-ink hover:bg-surface"
-                      }`}
-                    >
-                      <span className="truncate">
-                        {option.stockName}{" "}
-                        <span className="text-inkDim">{option.ticker}</span>
+                  <li key={group.boardKey} className="px-3 py-2">
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={state.all}
+                        ref={(el) => {
+                          if (el) el.indeterminate = !state.all && !state.none;
+                        }}
+                        onChange={() => toggleBoard(group)}
+                        className="h-3.5 w-3.5 shrink-0 accent-accent"
+                      />
+                      <span className="truncate text-xs font-medium text-ink">{group.boardLabel}</span>
+                      <span className="shrink-0 text-[11px] text-inkDim">
+                        {includedCount}/{group.stocks.length} 只
                       </span>
-                      <span className="max-w-[55%] shrink-0 truncate text-[11px] text-inkDim">
-                        {option.boardLabel}
-                      </span>
-                    </button>
+                      {brief ? (
+                        <span className="ml-auto shrink-0 text-[11px] text-inkDim">
+                          涨停 {brief.limitUpCount} · 最高 {brief.maxBoard} 板 · 活口 {brief.aliveCount}
+                        </span>
+                      ) : null}
+                    </label>
+                    {group.stocks.length === 0 ? (
+                      <p className="py-1 pl-6 text-[11px] text-inkDim">该板块暂无生效股票</p>
+                    ) : (
+                      <ul className="ml-1.5 mt-1 border-l border-line/60 pl-3">
+                        {group.stocks.map((stock) => {
+                          const key = stockSelectionKey(group.boardKey, stock.thscode);
+                          return (
+                            <li key={key}>
+                              <label className="flex cursor-pointer items-center gap-2 py-0.5 text-xs text-ink">
+                                <input
+                                  type="checkbox"
+                                  checked={!excludedStocks.has(key)}
+                                  onChange={() => toggleStock(group.boardKey, stock.thscode)}
+                                  className="h-3.5 w-3.5 shrink-0 accent-accent"
+                                />
+                                <span className="truncate">{stock.stockName}</span>
+                                <span className="shrink-0 text-[11px] text-inkDim">{stock.ticker}</span>
+                              </label>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
                   </li>
                 );
               })}
             </ul>
           )}
         </div>
-
-        {selectedOption ? (
-          <div className="flex flex-col gap-2">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <label className="flex flex-col gap-1 text-xs text-inkMuted">
-                标的别名（主项 · 事项）
-                <input
-                  type="text"
-                  value={stockAlias}
-                  onChange={(event) => setStockAlias(event.target.value)}
-                  className="rounded-md border border-line bg-surface px-2 py-1.5 text-xs text-ink outline-none focus:border-accent/50"
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-xs text-inkMuted">
-                板块别名（子项）
-                <input
-                  type="text"
-                  value={boardAlias}
-                  onChange={(event) => setBoardAlias(event.target.value)}
-                  className="rounded-md border border-line bg-surface px-2 py-1.5 text-xs text-ink outline-none focus:border-accent/50"
-                />
-              </label>
-            </div>
-            <p className="text-[11px] text-inkDim">
-              主项（事项）代表最关注的票或计划的龙头票，子项代表该板块其他票的情况；别名仅显示在小窗中，建议不要填写股票或板块真实名称。已选：
-              {selectedOption.stockName}（{selectedOption.boardLabel}）
-            </p>
-          </div>
-        ) : null}
 
         {!pipSupported ? (
           <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-600">
@@ -408,7 +618,9 @@ export function WatchAssistant({
 
         <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
           {pipOpen ? (
-            <span className="mr-auto text-[11px] text-inkDim">便签小窗已打开</span>
+            <span className="mr-auto text-[11px] text-inkDim">便签小窗已打开，勾选变化会自动同步</span>
+          ) : rows.length === 0 ? (
+            <span className="mr-auto text-[11px] text-inkDim">请至少勾选一个板块或股票</span>
           ) : null}
           <button
             type="button"
@@ -416,7 +628,7 @@ export function WatchAssistant({
             disabled={confirmDisabled}
             className="rounded-md border border-accent/40 bg-accent/15 px-3 py-1.5 text-xs leading-4 text-accent transition-colors hover:bg-accent/25 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            {pipOpen ? "更新小窗" : "打开便签小窗"}
+            {pipOpen ? "显示小窗" : "打开便签小窗"}
           </button>
         </div>
       </div>

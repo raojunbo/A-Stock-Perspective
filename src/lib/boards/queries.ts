@@ -39,13 +39,6 @@ export type GlobalBoardData = {
   latestTradeDate: string | null;
 };
 
-export type BoardDiscoveryPageData = GlobalBoardData & {
-  /** 当前用户已加入过跟踪的 source_board_key（含已结束跟踪，供「已跟踪」状态） */
-  trackedSourceBoardKeys: string[];
-  /** source_board_key -> 跟踪板块 id（已跟踪点击跳转用） */
-  trackedBoardIdBySource: Record<string, string>;
-};
-
 export type TrackedBoardsPageData = GlobalBoardData & {
   trackedBoards: TrackedBoard[];
   trackedStocks: TrackedBoardStock[];
@@ -55,6 +48,14 @@ export type TrackedBoardsPageData = GlobalBoardData & {
   initialStockOrder: Record<string, string[]>;
   /** 个人板块周期阶段：trackedBoardId -> 交易日 -> 阶段 */
   initialStages: Record<string, Record<string, ThemeStageLabel>>;
+};
+
+/** 板块组（发现/跟踪/盯盘）共用的一份工作台数据 */
+export type BoardsWorkspaceData = TrackedBoardsPageData & {
+  /** 当前用户已加入过跟踪的 source_board_key（含已结束跟踪，供「已跟踪」状态） */
+  trackedSourceBoardKeys: string[];
+  /** source_board_key -> 跟踪板块 id（已跟踪点击跳转用） */
+  trackedBoardIdBySource: Record<string, string>;
 };
 
 type BoardRegistryRow = {
@@ -403,16 +404,16 @@ export const loadGlobalBoardData = cache(async (): Promise<GlobalBoardData> => {
   };
 });
 
-export const loadBoardDiscoveryPageData =
-  cache(async (): Promise<BoardDiscoveryPageData> => {
+/** 当前用户 source_board_key -> 跟踪板块 id 映射（发现页「已跟踪」状态与跳转用） */
+const loadTrackedSourceMap = cache(
+  async (): Promise<{
+    trackedSourceBoardKeys: string[];
+    trackedBoardIdBySource: Record<string, string>;
+  }> => {
     const global = await loadGlobalBoardData();
     const ctx = await getReadContext();
     if (!ctx || !global.userId) {
-      return {
-        ...global,
-        trackedSourceBoardKeys: [],
-        trackedBoardIdBySource: {},
-      };
+      return { trackedSourceBoardKeys: [], trackedBoardIdBySource: {} };
     }
     const { supabase } = ctx;
     const rows = await safeQuery<TrackedSourceRow>(
@@ -435,11 +436,11 @@ export const loadBoardDiscoveryPageData =
       trackedBoardIdBySource[row.source_board_key] = row.id;
     }
     return {
-      ...global,
       trackedSourceBoardKeys: Object.keys(trackedBoardIdBySource),
       trackedBoardIdBySource,
     };
-  });
+  }
+);
 
 export const loadTrackedBoardsPageData = cache(
   async (): Promise<TrackedBoardsPageData> => {
@@ -606,5 +607,16 @@ export const loadTrackedBoardsPageData = cache(
       initialStockOrder,
       initialStages,
     };
+  }
+);
+
+/** 板块发现 / 板块跟踪 / 盯盘助手 共用：全局事实 + 当前用户跟踪与标注 */
+export const loadBoardsWorkspaceData = cache(
+  async (): Promise<BoardsWorkspaceData> => {
+    const [tracked, sourceMap] = await Promise.all([
+      loadTrackedBoardsPageData(),
+      loadTrackedSourceMap(),
+    ]);
+    return { ...tracked, ...sourceMap };
   }
 );

@@ -27,8 +27,10 @@ type SnapshotResponse = {
 };
 
 const THSCODE_PATTERN = /^\d{6}\.(SH|SZ|BJ)$/;
+/** 单次最多查询的标的数（与同花顺快照接口单批上限一致） */
+const MAX_QUOTE_CODES = 100;
 
-/** 单只标的的实时数字行情（仅返回数字，不返回股票名称与任何行情术语） */
+/** 多只标的的实时数字行情（仅返回数字，不返回股票名称与任何行情术语） */
 export async function GET(request: Request) {
   if (!isDevAuthBypassEnabled()) {
     if (!isSupabaseConfigured()) {
@@ -43,34 +45,41 @@ export async function GET(request: Request) {
     }
   }
 
-  const thscode = new URL(request.url).searchParams.get("thscode")?.trim() ?? "";
-  if (!THSCODE_PATTERN.test(thscode)) {
-    return NextResponse.json({ ok: false, error: "invalid thscode" }, { status: 400 });
+  const thscodes = [
+    ...new Set(
+      (new URL(request.url).searchParams.get("thscodes") ?? "")
+        .split(",")
+        .map((code) => code.trim())
+        .filter(Boolean)
+    ),
+  ];
+  if (
+    thscodes.length === 0 ||
+    thscodes.length > MAX_QUOTE_CODES ||
+    thscodes.some((code) => !THSCODE_PATTERN.test(code))
+  ) {
+    return NextResponse.json({ ok: false, error: "invalid thscodes" }, { status: 400 });
   }
 
   try {
     const data = await fuyaoGet<SnapshotResponse>("/api/a-share/prices/snapshot", {
-      thscodes: thscode,
+      thscodes: thscodes.join(","),
     });
-    const items = data.item ?? [];
-    const item = items.find((entry) => entry.thscode === thscode) ?? items[0];
-    const price = Number(item?.last_price);
-    if (!item || !Number.isFinite(price) || price <= 0) {
-      return NextResponse.json(
-        { ok: false, error: "quote unavailable" },
-        { status: 502 }
-      );
-    }
-    return NextResponse.json({
-      ok: true,
-      quote: {
-        thscode,
-        price,
-        changePct: Number(item.price_change_ratio_pct ?? 0),
-        priceChange: Number(item.price_change ?? 0),
-        updatedAt: new Date().toISOString(),
-      },
+    const updatedAt = new Date().toISOString();
+    const quotes = (data.item ?? []).flatMap((item) => {
+      const price = Number(item.last_price);
+      if (!item.thscode || !Number.isFinite(price) || price <= 0) return [];
+      return [
+        {
+          thscode: item.thscode,
+          price,
+          changePct: Number(item.price_change_ratio_pct ?? 0),
+          priceChange: Number(item.price_change ?? 0),
+          updatedAt,
+        },
+      ];
     });
+    return NextResponse.json({ ok: true, quotes });
   } catch (error) {
     if (
       error instanceof FuyaoApiError &&

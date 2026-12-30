@@ -5,15 +5,23 @@ import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
 import { TimeRangeControl } from "@/components/workbench/TimeRangeControl";
+import {
+  pathnameToWorkbenchTab,
+  switchWorkbenchTab,
+  useActiveWorkbenchTab,
+  type WorkbenchTabKey,
+} from "@/lib/workbench-tabs";
 
-const NAV_ITEMS = [
-  { href: "/workbench/tracked", label: "我的跟踪", description: "个人跟踪板块工作台" },
-  { href: "/workbench/discover", label: "板块发现", description: "全局板块观察与跟踪" },
-  { href: "/workbench/watch", label: "盯盘助手", description: "摸鱼盯盘小窗" },
-  { href: "/workbench/narratives", label: "分词台账", description: "涨停原因拆词明细" },
-  { href: "/workbench/notes", label: "复盘笔记", description: "每日复盘文章与导出" },
-  { href: "/workbench/docs", label: "文档", description: "开发计划与说明" },
-  { href: "/workbench/api-test", label: "接口测试", description: "同花顺数据调试" },
+const NAV_ITEMS: {
+  tab: WorkbenchTabKey;
+  href: string;
+  label: string;
+  description: string;
+}[] = [
+  { tab: "discover", href: "/workbench/discover", label: "板块发现", description: "全局板块观察与跟踪" },
+  { tab: "tracked", href: "/workbench/tracked", label: "板块跟踪", description: "个人跟踪板块工作台" },
+  { tab: "notes", href: "/workbench/notes", label: "每日复盘", description: "每日复盘文章与导出" },
+  { tab: "watch", href: "/workbench/watch", label: "盯盘助手", description: "摸鱼盯盘小窗" },
 ];
 
 type Props = {
@@ -28,10 +36,17 @@ export function WorkbenchShell({
   isDevBypass = false,
 }: Props) {
   const pathname = usePathname();
+  /** 保活容器挂载时为客户端激活 tab；在 profile / docs 等页面为 null */
+  const activeTab = useActiveWorkbenchTab();
+  const pathnameTab = pathnameToWorkbenchTab(pathname);
+  const headerTab = activeTab ?? pathnameTab;
 
   return (
     <div className="min-h-screen bg-canvas lg:flex">
-      <aside className="border-b border-line bg-canvas lg:fixed lg:inset-y-0 lg:left-0 lg:flex lg:w-40 lg:flex-col lg:border-b-0 lg:border-r">
+      <aside
+        data-workbench-aside
+        className="border-b border-line bg-canvas lg:fixed lg:inset-y-0 lg:left-0 lg:flex lg:w-40 lg:flex-col lg:border-b-0 lg:border-r"
+      >
         <div className="px-4 py-5">
           <Link href="/" className="text-sm font-semibold tracking-tight text-ink">
             A股超短大局观
@@ -41,11 +56,18 @@ export function WorkbenchShell({
 
         <nav className="flex gap-2 overflow-x-auto px-3 pb-3 lg:block lg:space-y-1 lg:overflow-visible lg:px-3 lg:pb-0">
           {NAV_ITEMS.map((item) => {
-            const active = pathname === item.href || pathname.startsWith(`${item.href}/`);
+            const active = activeTab
+              ? activeTab === item.tab
+              : pathname === item.href || pathname.startsWith(`${item.href}/`);
             return (
               <Link
                 key={item.href}
                 href={item.href}
+                onClick={(event) => {
+                  if (!activeTab) return;
+                  event.preventDefault();
+                  switchWorkbenchTab({ tab: item.tab });
+                }}
                 aria-current={active ? "page" : undefined}
                 className={`shrink-0 rounded-md px-3 py-2.5 transition-colors lg:block ${
                   active
@@ -92,11 +114,12 @@ export function WorkbenchShell({
       </aside>
 
       <div className="min-w-0 flex-1 lg:pl-40">
-        <header className="flex flex-col gap-2 border-b border-line/80 px-4 py-3 sm:h-16 sm:flex-row sm:items-center sm:justify-between sm:py-0 md:px-6">
+        <header
+          data-workbench-header
+          className="flex flex-col gap-2 border-b border-line/80 px-4 py-3 sm:h-16 sm:flex-row sm:items-center sm:justify-between sm:py-0 md:px-6"
+        >
           <p className="text-sm font-medium text-ink">板块周期与短线情绪</p>
-          {pathname.startsWith("/workbench/tracked") ||
-          pathname.startsWith("/workbench/discover") ||
-          pathname.startsWith("/workbench/echelon") ? (
+          {headerTab === "tracked" || headerTab === "discover" ? (
             <TimeRangeControl />
           ) : (
             <span className="text-[11px] text-inkDim">数据来源：同花顺扶摇 · 非投资建议</span>

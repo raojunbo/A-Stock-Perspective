@@ -1,5 +1,5 @@
-import { TrackedBoardsWorkbench } from "@/components/TrackedBoardsWorkbench";
-import { loadTrackedBoardsPageData } from "@/lib/boards/queries";
+import { WorkbenchTabs } from "@/components/workbench/WorkbenchTabs";
+import { loadBoardsWorkspaceData } from "@/lib/boards/queries";
 
 export const dynamic = "force-dynamic";
 
@@ -13,20 +13,13 @@ export default async function TrackedBoardsPage({ searchParams }: Props) {
     typeof boardParam === "string" && boardParam.trim()
       ? boardParam.trim()
       : undefined;
-  const data = await loadTrackedBoardsPageData();
+  const boardsData = await loadBoardsWorkspaceData();
   return (
-    <section className="min-w-0">
-      <TrackedBoardsWorkbench
-        initialBoards={data.trackedBoards}
-        initialStocks={data.trackedStocks}
-        stockPricesByDay={data.stockPricesByDay}
-        baseBoardStocks={data.boardStocks}
-        initialMarks={data.initialMarks}
-        initialStages={data.initialStages}
-        initialStockOrder={data.initialStockOrder}
-        userId={data.userId}
-        focusBoardId={focusBoardId}
-      />
-    </section>
+    <WorkbenchTabs
+      initialTab="tracked"
+      boardsData={boardsData}
+      notesData={null}
+      focusBoardId={focusBoardId}
+    />
   );
 }

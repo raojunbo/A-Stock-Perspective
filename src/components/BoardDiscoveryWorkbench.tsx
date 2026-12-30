@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
 import { EchelonGrid } from "@/components/EchelonGrid";
 import { buildEchelonGrid } from "@/lib/echelon";
 import { buildSnapshotFromBoardData } from "@/lib/board-snapshot";
@@ -37,6 +36,8 @@ type Props = {
   trackedSourceBoardKeys: string[];
   trackedBoardIdBySource: Record<string, string>;
   userId: string | null;
+  /** 查看已跟踪板块：由 Tabs 容器切到跟踪 tab 并定位到该板块 */
+  onViewTracked?: (boardId?: string) => void;
 };
 
 /** 板块发现：全局只读板块观察页，唯一写操作是「跟踪」创建 user_tracked_boards */
@@ -47,13 +48,16 @@ export function BoardDiscoveryWorkbench({
   trackedSourceBoardKeys,
   trackedBoardIdBySource,
   userId,
+  onViewTracked,
 }: Props) {
-  const router = useRouter();
   const [presetId, setPresetId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
   const [showPower, setShowPower] = useState(false);
   const [keyword, setKeyword] = useState("");
   const [localSourceKeys, setLocalSourceKeys] = useState<string[]>([]);
+  const [localBoardIds, setLocalBoardIds] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [trackingKey, setTrackingKey] = useState<string | null>(null);
   const canPersist = Boolean(userId && isSupabaseConfigured());
 
   useEffect(() => {
@@ -65,11 +69,25 @@ export function BoardDiscoveryWorkbench({
     if (canPersist) return;
     const state = loadLocalTrackedState();
     setLocalSourceKeys(state.boards.map((board) => board.sourceBoardKey));
+    setLocalBoardIds(
+      Object.fromEntries(state.boards.map((board) => [board.sourceBoardKey, board.id]))
+    );
   }, [canPersist]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), 3000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   const mergedTrackedSourceKeys = useMemo(
     () => [...new Set([...trackedSourceBoardKeys, ...localSourceKeys])],
     [trackedSourceBoardKeys, localSourceKeys]
+  );
+
+  const mergedTrackedBoardIds = useMemo(
+    () => ({ ...trackedBoardIdBySource, ...localBoardIds }),
+    [trackedBoardIdBySource, localBoardIds]
   );
 
   const snapshot = useMemo(
@@ -149,11 +167,14 @@ export function BoardDiscoveryWorkbench({
 
   const handleTrackBoard = useCallback(
     async (sourceBoardKey: string) => {
+      if (trackingKey) return;
       setError(null);
+      setNotice(null);
       const record = registry[sourceBoardKey];
       if (!record) return;
-      if (canPersist && userId) {
-        try {
+      setTrackingKey(sourceBoardKey);
+      try {
+        if (canPersist && userId) {
           const supabase = createClient();
           const { data, error: rpcError } = await supabase.rpc("track_board", {
             p_source_board_key: sourceBoardKey,
@@ -163,6 +184,7 @@ export function BoardDiscoveryWorkbench({
             | { id?: string }
             | null;
           if (row?.id) {
+            setLocalBoardIds((prev) => ({ ...prev, [sourceBoardKey]: row.id! }));
             // 跟踪后批量补齐自动股票历史缺口（失败不阻断，盘后任务会继续补）
             try {
               await fetch("/api/workbench/tracked/backfill-board", {
@@ -171,45 +193,45 @@ export function BoardDiscoveryWorkbench({
                 body: JSON.stringify({ trackedBoardId: row.id }),
               });
             } catch {
-              // 忽略回补失败，继续进入我的跟踪
+              // 忽略回补失败，不影响跟踪状态
             }
-            router.push(`/workbench/tracked?board=${row.id}`);
-          } else {
-            router.push("/workbench/tracked");
           }
-        } catch (err) {
-          console.warn(
-            "[discover] 创建跟踪板块失败：",
-            err instanceof Error ? err.message : err
-          );
-          setError("跟踪失败，请稍后重试");
+        } else {
+          const board = createLocalTrackedBoard({
+            registry,
+            boardStocks,
+            sourceBoardKey,
+          });
+          if (!board) return;
+          setLocalBoardIds((prev) => ({ ...prev, [sourceBoardKey]: board.id }));
         }
-        return;
+        setLocalSourceKeys((prev) =>
+          prev.includes(sourceBoardKey) ? prev : [...prev, sourceBoardKey]
+        );
+        setNotice(`已开始跟踪「${record.name}」，可在「板块跟踪」中查看`);
+      } catch (err) {
+        console.warn(
+          "[discover] 创建跟踪板块失败：",
+          err instanceof Error ? err.message : err
+        );
+        setError("跟踪失败，请稍后重试");
+      } finally {
+        setTrackingKey(null);
       }
-      const board = createLocalTrackedBoard({
-        registry,
-        boardStocks,
-        sourceBoardKey,
-      });
-      if (!board) return;
-      setLocalSourceKeys((prev) =>
-        prev.includes(sourceBoardKey) ? prev : [...prev, sourceBoardKey]
-      );
-      router.push(`/workbench/tracked?board=${board.id}`);
     },
-    [canPersist, userId, registry, boardStocks, router]
+    [canPersist, userId, registry, boardStocks, trackingKey]
   );
 
   const handleOpenTrackedBoard = useCallback(
     (sourceBoardKey: string) => {
       const id =
-        trackedBoardIdBySource[sourceBoardKey] ??
+        mergedTrackedBoardIds[sourceBoardKey] ??
         loadLocalTrackedState().boards.find(
           (board) => board.sourceBoardKey === sourceBoardKey
         )?.id;
-      router.push(id ? `/workbench/tracked?board=${id}` : "/workbench/tracked");
+      onViewTracked?.(id);
     },
-    [trackedBoardIdBySource, router]
+    [mergedTrackedBoardIds, onViewTracked]
   );
 
   if (snapshot.days.length === 0) {
@@ -256,9 +278,18 @@ export function BoardDiscoveryWorkbench({
           ) : null}
         </div>
         <span className="text-[11px] text-inkDim">
-          板块发现只读观察；点击「跟踪」自动建立股票池并同步行情
+          板块发现只读观察；点击「去跟踪」自动建立股票池并同步行情
         </span>
       </div>
+
+      {notice ? (
+        <div
+          role="status"
+          className="fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs leading-4 text-emerald-700 shadow-lg dark:text-emerald-300"
+        >
+          {notice}
+        </div>
+      ) : null}
 
       {gridData.rows.length === 0 ? (
         <div className="rounded-lg border border-dashed border-line px-6 py-16 text-center">

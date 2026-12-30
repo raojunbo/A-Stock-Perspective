@@ -1,20 +1,15 @@
-import { BoardDiscoveryWorkbench } from "@/components/BoardDiscoveryWorkbench";
-import { loadBoardDiscoveryPageData } from "@/lib/boards/queries";
+import { WorkbenchTabs } from "@/components/workbench/WorkbenchTabs";
+import { loadBoardsWorkspaceData } from "@/lib/boards/queries";
 
 export const dynamic = "force-dynamic";
 
 export default async function BoardDiscoveryPage() {
-  const data = await loadBoardDiscoveryPageData();
+  const boardsData = await loadBoardsWorkspaceData();
   return (
-    <section className="min-w-0">
-      <BoardDiscoveryWorkbench
-        registry={data.registry}
-        boardStocks={data.boardStocks}
-        stockPricesByDay={data.stockPricesByDay}
-        trackedSourceBoardKeys={data.trackedSourceBoardKeys}
-        trackedBoardIdBySource={data.trackedBoardIdBySource}
-        userId={data.userId}
-      />
-    </section>
+    <WorkbenchTabs
+      initialTab="discover"
+      boardsData={boardsData}
+      notesData={null}
+    />
   );
 }
