@@ -1,16 +1,16 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EchelonGrid } from "@/components/EchelonGrid";
 import { buildEchelonGrid } from "@/lib/echelon";
 import { buildSnapshotFromBoardData } from "@/lib/board-snapshot";
+import { MonthCalendarPicker } from "@/components/workbench/MonthCalendarPicker";
 import {
-  DEFAULT_TIME_RANGE_ID,
-  filterTradingDays,
-  loadTimeRangePreset,
-  subscribeTimeRangePreset,
-  type TimeRangePresetId,
-} from "@/lib/date-range";
+  currentShanghaiMonth,
+  listDiscoverMonths,
+  sliceDiscoverMonthData,
+  type DiscoverMonthData,
+} from "@/lib/boards/discover-month";
 import {
   computeThemeLifecycles,
   filterActiveThemesForWindow,
@@ -20,9 +20,11 @@ import {
 import {
   createLocalTrackedBoard,
   loadLocalTrackedState,
+  shanghaiDateOf,
 } from "@/lib/tracked-boards";
 import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
+import { loadDiscoverMonthDataAction } from "@/app/workbench/tabs-actions";
 import type {
   BoardRegistry,
   BoardStockRecord,
@@ -33,6 +35,8 @@ type Props = {
   registry: BoardRegistry;
   boardStocks: BoardStockRecord[];
   stockPricesByDay: Record<string, Record<string, StockDailyPrice>>;
+  /** 行情表最早交易日：用于限定可选月份范围 */
+  earliestTradeDate?: string | null;
   trackedSourceBoardKeys: string[];
   trackedBoardIdBySource: Record<string, string>;
   userId: string | null;
@@ -40,17 +44,17 @@ type Props = {
   onViewTracked?: (boardId?: string) => void;
 };
 
-/** 板块发现：全局只读板块观察页，唯一写操作是「跟踪」创建 user_tracked_boards */
+/** 板块发现：全局只读板块观察页，按成组月份查看，唯一写操作是「跟踪」创建 user_tracked_boards */
 export function BoardDiscoveryWorkbench({
   registry,
   boardStocks,
   stockPricesByDay,
+  earliestTradeDate,
   trackedSourceBoardKeys,
   trackedBoardIdBySource,
   userId,
   onViewTracked,
 }: Props) {
-  const [presetId, setPresetId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
   const [showPower, setShowPower] = useState(false);
   const [keyword, setKeyword] = useState("");
   const [localSourceKeys, setLocalSourceKeys] = useState<string[]>([]);
@@ -60,10 +64,78 @@ export function BoardDiscoveryWorkbench({
   const [trackingKey, setTrackingKey] = useState<string | null>(null);
   const canPersist = Boolean(userId && isSupabaseConfigured());
 
-  useEffect(() => {
-    setPresetId(loadTimeRangePreset());
-    return subscribeTimeRangePreset(setPresetId);
-  }, []);
+  const latestMonth = useMemo(() => {
+    const dates = Object.keys(stockPricesByDay).sort();
+    return dates.length > 0 ? dates[dates.length - 1].slice(0, 7) : null;
+  }, [stockPricesByDay]);
+
+  // 默认本月；本月尚无行情时（如月初/假期）回退到最新有数据的月份
+  const initialMonth = useMemo(() => {
+    const current = currentShanghaiMonth();
+    return latestMonth && current > latestMonth ? latestMonth : current;
+  }, [latestMonth]);
+
+  const monthOptions = useMemo(
+    () =>
+      listDiscoverMonths({
+        registry,
+        earliestMonth: earliestTradeDate?.slice(0, 7) ?? null,
+        currentMonth: initialMonth,
+      }),
+    [registry, earliestTradeDate, initialMonth]
+  );
+
+  const initialMonthData = useMemo(
+    () =>
+      sliceDiscoverMonthData({
+        month: initialMonth,
+        registry,
+        boardStocks,
+        stockPricesByDay,
+      }),
+    [initialMonth, registry, boardStocks, stockPricesByDay]
+  );
+
+  const [selectedMonth, setSelectedMonth] = useState(initialMonth);
+  const [monthData, setMonthData] = useState<DiscoverMonthData>(initialMonthData);
+  const [loadingMonth, setLoadingMonth] = useState(false);
+  const monthCacheRef = useRef<Record<string, DiscoverMonthData>>({});
+  const monthRequestRef = useRef(0);
+
+  const handleMonthChange = useCallback(
+    async (nextMonth: string) => {
+      if (nextMonth === selectedMonth) return;
+      setError(null);
+      setSelectedMonth(nextMonth);
+      const requestId = ++monthRequestRef.current;
+      const cached =
+        monthCacheRef.current[nextMonth] ??
+        (nextMonth === initialMonth ? initialMonthData : null);
+      if (cached) {
+        setLoadingMonth(false);
+        setMonthData(cached);
+        return;
+      }
+      setLoadingMonth(true);
+      try {
+        const next = await loadDiscoverMonthDataAction(nextMonth);
+        if (requestId !== monthRequestRef.current) return;
+        monthCacheRef.current[nextMonth] = next;
+        setMonthData(next);
+      } catch (err) {
+        if (requestId !== monthRequestRef.current) return;
+        console.warn(
+          "[discover] 加载月份数据失败：",
+          err instanceof Error ? err.message : err
+        );
+        setSelectedMonth(monthData.month);
+        setError("加载该月份数据失败，请稍后重试");
+      } finally {
+        if (requestId === monthRequestRef.current) setLoadingMonth(false);
+      }
+    },
+    [selectedMonth, initialMonth, initialMonthData, monthData.month]
+  );
 
   useEffect(() => {
     if (canPersist) return;
@@ -93,20 +165,20 @@ export function BoardDiscoveryWorkbench({
   const snapshot = useMemo(
     () =>
       buildSnapshotFromBoardData({
-        registry,
-        boardStocks,
-        stockPricesByDay,
+        registry: monthData.registry,
+        boardStocks: monthData.boardStocks,
+        stockPricesByDay: monthData.stockPricesByDay,
       }),
-    [registry, boardStocks, stockPricesByDay]
+    [monthData]
   );
 
   const visibleDays = useMemo(
-    () => filterTradingDays(snapshot.days, presetId),
-    [snapshot.days, presetId]
+    () => snapshot.days.filter((day) => day.date.startsWith(monthData.month)),
+    [snapshot.days, monthData.month]
   );
 
   const lifecycles = useMemo<ThemeLifecycle[]>(() => {
-    const registryRecords = Object.values(registry);
+    const registryRecords = Object.values(monthData.registry);
     if (registryRecords.length > 0) {
       return registryRecords
         .map((record) => ({
@@ -118,7 +190,7 @@ export function BoardDiscoveryWorkbench({
         .sort((a, b) => a.startDate.localeCompare(b.startDate));
     }
     return computeThemeLifecycles(snapshot);
-  }, [registry, snapshot]);
+  }, [monthData.registry, snapshot]);
 
   const fullGrid = useMemo(
     () =>
@@ -127,11 +199,11 @@ export function BoardDiscoveryWorkbench({
         limitUpByDay: snapshot.limitUpByDay,
         limitDownByDay: snapshot.limitDownByDay,
         extraQuotesByDay: snapshot.extraQuotesByDay,
-        boardStocks,
-        boardRegistry: registry,
-        stockPricesByDay,
+        boardStocks: monthData.boardStocks,
+        boardRegistry: monthData.registry,
+        stockPricesByDay: monthData.stockPricesByDay,
       }),
-    [snapshot, boardStocks, registry, stockPricesByDay]
+    [snapshot, monthData]
   );
 
   const gridData = useMemo(() => {
@@ -165,12 +237,37 @@ export function BoardDiscoveryWorkbench({
     return { days: visibleDays, rows };
   }, [fullGrid, visibleDays, lifecycles, keyword, snapshot.boardMeta]);
 
+  // 系统板块活跃度：最近 10 个交易日内有新增成员股票为热门，否则为冷却
+  const systemCoolingBoardKeys = useMemo(() => {
+    const dates = Object.keys(stockPricesByDay)
+      .filter((date) => Object.keys(stockPricesByDay[date] ?? {}).length > 0)
+      .sort();
+    if (dates.length <= 10) return [];
+    const cutoff = dates[dates.length - 1 - 10];
+    const boardHasStocks = new Set<string>();
+    const lastAddedByBoard: Record<string, string> = {};
+    for (const stock of monthData.boardStocks) {
+      boardHasStocks.add(stock.boardKey);
+      if (!stock.createdAt) continue;
+      const date = shanghaiDateOf(stock.createdAt);
+      if (!date) continue;
+      const prev = lastAddedByBoard[stock.boardKey];
+      if (!prev || date > prev) lastAddedByBoard[stock.boardKey] = date;
+    }
+    return Object.keys(monthData.registry).filter((key) => {
+      if (!boardHasStocks.has(key)) return true;
+      const lastAdded = lastAddedByBoard[key];
+      if (!lastAdded) return false;
+      return lastAdded <= cutoff;
+    });
+  }, [stockPricesByDay, monthData.boardStocks, monthData.registry]);
+
   const handleTrackBoard = useCallback(
     async (sourceBoardKey: string) => {
       if (trackingKey) return;
       setError(null);
       setNotice(null);
-      const record = registry[sourceBoardKey];
+      const record = monthData.registry[sourceBoardKey];
       if (!record) return;
       setTrackingKey(sourceBoardKey);
       try {
@@ -198,8 +295,8 @@ export function BoardDiscoveryWorkbench({
           }
         } else {
           const board = createLocalTrackedBoard({
-            registry,
-            boardStocks,
+            registry: monthData.registry,
+            boardStocks: monthData.boardStocks,
             sourceBoardKey,
           });
           if (!board) return;
@@ -219,7 +316,7 @@ export function BoardDiscoveryWorkbench({
         setTrackingKey(null);
       }
     },
-    [canPersist, userId, registry, boardStocks, trackingKey]
+    [canPersist, userId, monthData, trackingKey]
   );
 
   const handleOpenTrackedBoard = useCallback(
@@ -234,23 +331,38 @@ export function BoardDiscoveryWorkbench({
     [mergedTrackedBoardIds, onViewTracked]
   );
 
-  if (snapshot.days.length === 0) {
-    return (
-      <section className="rounded-lg border border-dashed border-line px-6 py-16 text-center">
-        <p className="text-sm text-ink">暂无盘后数据</p>
-        <p className="mt-2 text-xs text-inkDim">
-          请等待定时任务（/api/cron/daily）完成抓取与入库
-        </p>
-      </section>
-    );
-  }
-
-  const latestDate = snapshot.days[snapshot.days.length - 1]?.date ?? "";
+  const latestDate = visibleDays[visibleDays.length - 1]?.date ?? "";
 
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
         <div className="flex flex-wrap items-center gap-2">
+          <MonthCalendarPicker
+            value={selectedMonth}
+            options={monthOptions}
+            disabled={loadingMonth}
+            onChange={(nextMonth) => void handleMonthChange(nextMonth)}
+          />
+          <input
+            value={keyword}
+            onChange={(event) => setKeyword(event.target.value)}
+            placeholder="搜索板块..."
+            className="w-44 rounded-md border border-line bg-surface px-2 py-1 text-xs text-ink outline-none focus:border-accent/60"
+          />
+          <span className="text-xs text-inkDim" title="数据来源：同花顺扶摇">
+            同花顺 · {latestDate || "-"}
+          </span>
+          {loadingMonth ? (
+            <span className="text-xs text-inkDim">加载中…</span>
+          ) : null}
+          {error ? (
+            <span className="text-xs text-red-500">{error}</span>
+          ) : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11px] text-inkDim">
+            板块发现只读观察；点击「去跟踪」自动建立股票池并同步行情
+          </span>
           <button
             type="button"
             onClick={() => setShowPower((prev) => !prev)}
@@ -264,22 +376,7 @@ export function BoardDiscoveryWorkbench({
             {showPower ? "隐藏" : "显示"}
             周期演变图
           </button>
-          <input
-            value={keyword}
-            onChange={(event) => setKeyword(event.target.value)}
-            placeholder="搜索板块..."
-            className="w-44 rounded-md border border-line bg-surface px-2 py-1 text-xs text-ink outline-none focus:border-accent/60"
-          />
-          <span className="text-xs text-inkDim" title="数据来源：同花顺扶摇">
-            同花顺 · {latestDate}
-          </span>
-          {error ? (
-            <span className="text-xs text-red-500">{error}</span>
-          ) : null}
         </div>
-        <span className="text-[11px] text-inkDim">
-          板块发现只读观察；点击「去跟踪」自动建立股票池并同步行情
-        </span>
       </div>
 
       {notice ? (
@@ -291,7 +388,14 @@ export function BoardDiscoveryWorkbench({
         </div>
       ) : null}
 
-      {gridData.rows.length === 0 ? (
+      {visibleDays.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-line px-6 py-16 text-center">
+          <p className="text-[15px] text-inkMuted">该月份暂无盘后数据</p>
+          <p className="mt-2 text-[13px] text-inkDim">
+            可切换其他月份查看，或等待定时任务（/api/cron/daily）完成抓取与入库
+          </p>
+        </div>
+      ) : gridData.rows.length === 0 ? (
         <div className="rounded-lg border border-dashed border-line px-6 py-16 text-center">
           {keyword.trim() ? (
             <>
@@ -307,10 +411,10 @@ export function BoardDiscoveryWorkbench({
           ) : (
             <>
               <p className="text-[15px] text-inkMuted">
-                当前时间范围内没有板块库跟踪数据
+                当前月份没有成组板块
               </p>
               <p className="mt-2 text-[13px] text-inkDim">
-                可调整顶部时间范围查看更早的板块。
+                可切换其他月份查看更早的板块。
               </p>
             </>
           )}
@@ -322,8 +426,9 @@ export function BoardDiscoveryWorkbench({
           data={gridData}
           themeLifecycles={lifecycles}
           boardMeta={snapshot.boardMeta}
+          systemCoolingBoardKeys={systemCoolingBoardKeys}
           showPower={showPower}
-          stockPricesByDay={stockPricesByDay}
+          stockPricesByDay={monthData.stockPricesByDay}
           trackedSourceBoardKeys={mergedTrackedSourceKeys}
           onTrackBoard={handleTrackBoard}
           onOpenTrackedBoard={handleOpenTrackedBoard}

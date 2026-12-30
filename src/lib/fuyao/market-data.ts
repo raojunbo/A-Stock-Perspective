@@ -18,9 +18,11 @@ import {
   writeStockDailyPrices,
 } from "./board-store";
 import {
+  autoEndInactiveTrackedBoards,
   readAllTrackedBoardStocks,
   syncAllTrackedBoardStocks,
 } from "./tracked-boards";
+import { TRACKED_INACTIVE_END_TRADING_DAYS } from "@/lib/tracked-boards";
 import { backfillPendingManualStocks } from "./historical-prices";
 import { syncTrackedPrices } from "./prices";
 
@@ -253,6 +255,17 @@ async function fuseAndSync(
     await writeBoardStocks(fusion.boardStocks);
     // 2) 把系统新增成员同步到用户跟踪股票表（已结束跟踪的板块不接收）
     await syncAllTrackedBoardStocks();
+    // 2.1) 连续 10 个交易日无新增自动股票的跟踪板块自动停止跟踪（在读取行情前执行，当天即停止请求）
+    if (days.length > TRACKED_INACTIVE_END_TRADING_DAYS) {
+      const cutoffDate =
+        days[days.length - 1 - TRACKED_INACTIVE_END_TRADING_DAYS].date;
+      const endedCount = await autoEndInactiveTrackedBoards(cutoffDate);
+      if (endedCount > 0) {
+        console.log(
+          `[tracked-boards] 自动停止 ${endedCount} 个连续 ${TRACKED_INACTIVE_END_TRADING_DAYS} 个交易日无新增的跟踪板块`
+        );
+      }
+    }
     // 3) 重试待回补历史行情的手动股票
     await backfillPendingManualStocks();
     // 4) 读取全部未结束跟踪板块的 active 股票（含原板块已结束、手动股票）

@@ -34,6 +34,28 @@ export async function syncAllTrackedBoardStocks(): Promise<void> {
   }
 }
 
+/** 自动停止跟踪：连续 10 个交易日无新增自动股票的未结束跟踪板块 */
+export async function autoEndInactiveTrackedBoards(
+  cutoffDate: string
+): Promise<number> {
+  const client = createAdminClient();
+  if (!client) return 0;
+  try {
+    const { data, error } = await client.rpc(
+      "auto_end_inactive_tracked_boards",
+      { p_cutoff_date: cutoffDate }
+    );
+    if (error) throw error;
+    return typeof data === "number" ? data : 0;
+  } catch (error) {
+    console.warn(
+      "[tracked-boards] 自动停止无新增跟踪板块失败：",
+      error instanceof Error ? error.message : error
+    );
+    return 0;
+  }
+}
+
 export async function readAllTrackedBoardStocks(): Promise<BoardStockRecord[]> {
   const client = createAdminClient();
   if (!client) return [];

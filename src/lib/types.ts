@@ -130,6 +130,8 @@ export type BoardStockRecord = {
   name: string;
   ticker: string;
   joinedDate: string;
+  /** 成员行首次写入时间（用于判断板块最近新增成员） */
+  createdAt?: string;
 };
 
 /** 跟踪股票每日行情（stock_daily_prices 一行，字段对齐同花顺行情接口） */
@@ -210,6 +212,8 @@ export type MarketSnapshot = {
 };
 
 /** 用户跟踪板块（user_tracked_boards 一行） */
+export type TrackedBoardEndReason = "manual" | "inactive_10d";
+
 export type TrackedBoard = {
   id: string;
   /** 直接等于 id（UUID），跟踪页内部统一作为 boardKey */
@@ -222,6 +226,7 @@ export type TrackedBoard = {
   name: string;
   status: "active" | "ended";
   endedAt: string | null;
+  endReason: TrackedBoardEndReason | null;
   pinnedAt: string | null;
   isMainline: boolean;
   createdAt: string;

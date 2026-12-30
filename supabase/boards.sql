@@ -143,6 +143,10 @@ create table if not exists public.user_tracked_boards (
   check ((status = 'ended') = (ended_at is not null))
 );
 
+alter table public.user_tracked_boards
+  add column if not exists end_reason text check (end_reason in ('manual', 'inactive_10d')),
+  add column if not exists resumed_at timestamptz;
+
 create index if not exists idx_user_tracked_boards_list
   on public.user_tracked_boards (user_id, status, pinned_at desc, created_at desc);
 
@@ -478,6 +482,8 @@ begin
   update public.user_tracked_boards
   set status = 'active',
       ended_at = null,
+      end_reason = null,
+      resumed_at = now(),
       updated_at = now()
   where id = p_board_id and user_id = v_uid
   returning * into v_board;
@@ -674,6 +680,7 @@ begin
   update public.user_tracked_boards
   set status = 'ended',
       ended_at = coalesce(ended_at, now()),
+      end_reason = 'manual',
       is_mainline = false,
       updated_at = now()
   where id = p_board_id and user_id = v_uid
@@ -830,6 +837,53 @@ $$;
 
 revoke all on function public.sync_all_tracked_board_stocks() from public;
 grant execute on function public.sync_all_tracked_board_stocks() to service_role;
+
+-- 自动停止跟踪：连续 10 个交易日无新增自动股票的未结束跟踪板块，标记为自动结束
+-- p_cutoff_date = 最新交易日前第 10 个交易日；最后新增日期 <= 截止日即触发
+create or replace function public.auto_end_inactive_tracked_boards(p_cutoff_date date)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_count integer;
+begin
+  with activity as (
+    select b.id,
+           greatest(
+             b.created_at,
+             coalesce(b.resumed_at, b.created_at),
+             coalesce(
+               (
+                 select max(s.created_at)
+                 from public.user_tracked_board_stocks s
+                 where s.tracked_board_id = b.id
+                   and s.source = 'auto'
+               ),
+               b.created_at
+             )
+           ) as last_added_at
+    from public.user_tracked_boards b
+    where b.status = 'active'
+  )
+  update public.user_tracked_boards b
+  set status = 'ended',
+      ended_at = now(),
+      end_reason = 'inactive_10d',
+      is_mainline = false,
+      updated_at = now()
+  from activity a
+  where b.id = a.id
+    and (a.last_added_at at time zone 'Asia/Shanghai')::date <= p_cutoff_date;
+
+  get diagnostics v_count = row_count;
+  return v_count;
+end;
+$$;
+
+revoke all on function public.auto_end_inactive_tracked_boards(date) from public;
+grant execute on function public.auto_end_inactive_tracked_boards(date) to service_role;
 
 -- ----------------------------------------------------------------------------
 -- 用户能力开通表：一行 = 某用户拥有某项能力。目前只有 cloud_notes（云端复盘笔记），

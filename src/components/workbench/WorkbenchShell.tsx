@@ -4,9 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
 import { ThemeToggle } from "@/components/theme/ThemeToggle";
-import { TimeRangeControl } from "@/components/workbench/TimeRangeControl";
 import {
-  pathnameToWorkbenchTab,
   switchWorkbenchTab,
   useActiveWorkbenchTab,
   type WorkbenchTabKey,
@@ -38,8 +36,6 @@ export function WorkbenchShell({
   const pathname = usePathname();
   /** 保活容器挂载时为客户端激活 tab；在 profile / docs 等页面为 null */
   const activeTab = useActiveWorkbenchTab();
-  const pathnameTab = pathnameToWorkbenchTab(pathname);
-  const headerTab = activeTab ?? pathnameTab;
 
   return (
     <div className="min-h-screen bg-canvas lg:flex">
@@ -119,11 +115,7 @@ export function WorkbenchShell({
           className="flex flex-col gap-2 border-b border-line/80 px-4 py-3 sm:h-16 sm:flex-row sm:items-center sm:justify-between sm:py-0 md:px-6"
         >
           <p className="text-sm font-medium text-ink">板块周期与短线情绪</p>
-          {headerTab === "tracked" || headerTab === "discover" ? (
-            <TimeRangeControl />
-          ) : (
-            <span className="text-[11px] text-inkDim">数据来源：同花顺扶摇 · 非投资建议</span>
-          )}
+          <span className="text-[11px] text-inkDim">数据来源：同花顺扶摇 · 非投资建议</span>
         </header>
         <main className="min-w-0 px-4 py-5 md:px-6">{children}</main>
       </div>

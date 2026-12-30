@@ -205,6 +205,7 @@ export function WorkbenchTabs({
           registry={boards.registry}
           boardStocks={boards.boardStocks}
           stockPricesByDay={boards.stockPricesByDay}
+          earliestTradeDate={boards.earliestTradeDate}
           trackedSourceBoardKeys={boards.trackedSourceBoardKeys}
           trackedBoardIdBySource={boards.trackedBoardIdBySource}
           userId={boards.userId}

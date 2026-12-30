@@ -3,8 +3,12 @@ import type {
   BoardRegistry,
   BoardStockRecord,
   TrackedBoard,
+  TrackedBoardEndReason,
   TrackedBoardStock,
 } from "@/lib/types";
+
+/** 跟踪板块连续多少个交易日无新增自动股票后自动停止跟踪 */
+export const TRACKED_INACTIVE_END_TRADING_DAYS = 10;
 
 /**
  * 我的跟踪（纯函数 + 本地降级存储）：
@@ -37,6 +41,7 @@ export type TrackedBoardRowInfo = {
   sourceEndDate: string | null;
   status: "active" | "ended";
   endedAt: string | null;
+  endReason: TrackedBoardEndReason | null;
   pinnedAt: string | null;
   createdAt: string;
   autoCount: number;
@@ -166,6 +171,7 @@ export function buildTrackedBoardRowInfos(
       sourceEndDate: board.sourceEndDate,
       status: board.status,
       endedAt: board.endedAt,
+      endReason: board.endReason,
       pinnedAt: board.pinnedAt,
       createdAt: board.createdAt,
       autoCount,
@@ -231,6 +237,11 @@ export function normalizeLocalTrackedState(value: unknown): LocalTrackedBoardsSt
         name: typeof row.name === "string" ? row.name : row.sourceBoardKey,
         status,
         endedAt: status === "ended" && typeof row.endedAt === "string" ? row.endedAt : null,
+        endReason:
+          status === "ended" &&
+          (row.endReason === "manual" || row.endReason === "inactive_10d")
+            ? row.endReason
+            : null,
         pinnedAt: typeof row.pinnedAt === "string" ? row.pinnedAt : null,
         isMainline: row.isMainline === true,
         createdAt: typeof row.createdAt === "string" ? row.createdAt : new Date().toISOString(),
@@ -318,6 +329,7 @@ export function createLocalTrackedBoard(input: {
     name: name?.trim() || record.name,
     status: "active",
     endedAt: null,
+    endReason: null,
     pinnedAt: null,
     isMainline: false,
     createdAt: now,

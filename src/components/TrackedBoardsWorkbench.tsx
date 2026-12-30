@@ -31,8 +31,7 @@ import {
 import {
   DEFAULT_TIME_RANGE_ID,
   filterTradingDays,
-  loadTimeRangePreset,
-  subscribeTimeRangePreset,
+  TIME_RANGE_PRESETS,
   type TimeRangePresetId,
 } from "@/lib/date-range";
 import {
@@ -80,6 +79,15 @@ const FILTER_OPTIONS: { id: FilterMode; label: string }[] = [
   { id: "recognition", label: "辨识度" },
 ];
 
+/** 右侧日期列的显示区间（只影响列跨度，不筛选左侧板块） */
+const RANGE_OPTIONS: { id: TimeRangePresetId; label: string; title: string }[] = [
+  { id: "2w", label: "2周", title: "最近 2 周（约 10 个交易日）" },
+  { id: "1m", label: "1个月", title: "最近 1 个月（约 22 个交易日）" },
+  { id: "2m", label: "2个月", title: "最近 2 个月（约 44 个交易日）" },
+  { id: "3m", label: "3个月", title: "最近 3 个月（约 66 个交易日）" },
+  { id: "all", label: "全部", title: "全部可用日期" },
+];
+
 type TrackedStockRow = {
   tracked_board_id: string;
   thscode: string;
@@ -108,6 +116,32 @@ function rowToTrackedStock(row: TrackedStockRow): TrackedBoardStock {
   };
 }
 
+/** RPC 调用失败时刷新会话并重试一次，降低令牌过期/瞬时网络抖动导致的失败 */
+async function rpcWithRetry(
+  supabase: ReturnType<typeof createClient>,
+  fn: string,
+  args: Record<string, unknown>
+): Promise<{ error: { message?: string } | null }> {
+  let lastError: { message?: string } | null = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const { error } = await supabase.rpc(fn, args);
+    if (!error) return { error: null };
+    lastError = error;
+    if (attempt === 0) {
+      const message = error.message ?? "";
+      if (/jwt|token|unauthorized|expired/i.test(message)) {
+        try {
+          await supabase.auth.refreshSession();
+        } catch {
+          // 刷新失败仍继续重试一次
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+  return { error: lastError };
+}
+
 export function TrackedBoardsWorkbench({
   initialBoards,
   initialStocks,
@@ -124,7 +158,7 @@ export function TrackedBoardsWorkbench({
   const [boards, setBoards] = useState<TrackedBoard[]>(initialBoards);
   const [stocks, setStocks] = useState<TrackedBoardStock[]>(initialStocks);
   const [localHydrated, setLocalHydrated] = useState(false);
-  const [presetId, setPresetId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
+  const [rangeId, setRangeId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
   const [filter, setFilter] = useState<FilterMode>("all");
   const [showPower, setShowPower] = useState(false);
   const [manageBoardId, setManageBoardId] = useState<string | null>(null);
@@ -210,11 +244,6 @@ export function TrackedBoardsWorkbench({
       // 隐私模式等无法写入时忽略
     }
   }, [merges, customBoards, customBoardStocks, mergeHydrated]);
-
-  useEffect(() => {
-    setPresetId(loadTimeRangePreset());
-    return subscribeTimeRangePreset(setPresetId);
-  }, []);
 
   useEffect(() => {
     if (canPersist || localHydrated) return;
@@ -326,24 +355,53 @@ export function TrackedBoardsWorkbench({
     return targets;
   }, [stocks, merged.aliasByBoardKey, customBoards]);
 
+  // 「显示最近 N」按成组日筛选板块：取最近 N 个交易日窗口的起始日，成组日早于它的板块不展示
+  const rangeStartDate = useMemo(() => {
+    const preset = TIME_RANGE_PRESETS.find((item) => item.id === rangeId);
+    if (!preset?.tradingDayCount) return null;
+    const dates = Object.keys(stockPricesByDay)
+      .filter((date) => Object.keys(stockPricesByDay[date] ?? {}).length > 0)
+      .sort();
+    if (dates.length <= preset.tradingDayCount) return null;
+    return dates[dates.length - preset.tradingDayCount];
+  }, [stockPricesByDay, rangeId]);
+
+  const rangeRegistry = useMemo(() => {
+    if (!rangeStartDate) return viewRegistry;
+    const filtered: typeof viewRegistry = {};
+    for (const [key, record] of Object.entries(viewRegistry)) {
+      const groupedDate = record.groupedDates[0] ?? record.startDate;
+      if (groupedDate >= rangeStartDate) filtered[key] = record;
+    }
+    return filtered;
+  }, [viewRegistry, rangeStartDate]);
+
+  const rangeStocks = useMemo(
+    () =>
+      rangeStartDate
+        ? viewStocks.filter((stock) => stock.boardKey in rangeRegistry)
+        : viewStocks,
+    [viewStocks, rangeRegistry, rangeStartDate]
+  );
+
   const snapshot = useMemo(
     () =>
       buildSnapshotFromBoardData({
-        registry: viewRegistry,
-        boardStocks: viewStocks,
+        registry: rangeRegistry,
+        boardStocks: rangeStocks,
         stockPricesByDay,
       }),
-    [viewRegistry, viewStocks, stockPricesByDay]
+    [rangeRegistry, rangeStocks, stockPricesByDay]
   );
 
   const visibleDays = useMemo(
-    () => filterTradingDays(snapshot.days, presetId),
-    [snapshot.days, presetId]
+    () => filterTradingDays(snapshot.days, rangeId),
+    [snapshot.days, rangeId]
   );
 
   const lifecycles = useMemo<ThemeLifecycle[]>(
     () =>
-      Object.values(viewRegistry)
+      Object.values(rangeRegistry)
         .map((record) => ({
           reason: record.boardKey,
           status: (record.endDate ? "ended" : "active") as "active" | "ended",
@@ -351,7 +409,7 @@ export function TrackedBoardsWorkbench({
           endDate: record.endDate ?? undefined,
         }))
         .sort((a, b) => a.startDate.localeCompare(b.startDate)),
-    [viewRegistry]
+    [rangeRegistry]
   );
 
   const fullGrid = useMemo(
@@ -361,11 +419,11 @@ export function TrackedBoardsWorkbench({
         limitUpByDay: snapshot.limitUpByDay,
         limitDownByDay: snapshot.limitDownByDay,
         extraQuotesByDay: snapshot.extraQuotesByDay,
-        boardStocks: viewStocks,
-        boardRegistry: viewRegistry,
+        boardStocks: rangeStocks,
+        boardRegistry: rangeRegistry,
         stockPricesByDay,
       }),
-    [snapshot, viewStocks, viewRegistry, stockPricesByDay]
+    [snapshot, rangeStocks, rangeRegistry, stockPricesByDay]
   );
 
   const gridData = useMemo(() => {
@@ -382,10 +440,13 @@ export function TrackedBoardsWorkbench({
     return { days: visibleDays, rows };
   }, [fullGrid, visibleDays, lifecycles]);
 
-  // 左侧始终展示全部跟踪板块：被临时合并吞掉的成员不再单独展示，空板块也要渲染板块头
+  // 左侧展示时间窗口内成组的跟踪板块：被临时合并吞掉的成员不再单独展示，空板块也要渲染板块头
   const visibleEmptyBoardKeys = useMemo(
-    () => view.emptyBoardKeys.filter((key) => !merged.aliasByBoardKey[key]),
-    [view.emptyBoardKeys, merged.aliasByBoardKey]
+    () =>
+      view.emptyBoardKeys.filter(
+        (key) => !merged.aliasByBoardKey[key] && key in rangeRegistry
+      ),
+    [view.emptyBoardKeys, merged.aliasByBoardKey, rangeRegistry]
   );
 
   const trackedBoardInfo = useMemo(() => {
@@ -403,6 +464,7 @@ export function TrackedBoardsWorkbench({
         sourceEndDate: record.endDate,
         status: "active",
         endedAt: null,
+        endReason: null,
         pinnedAt: null,
         createdAt: record.createdAt,
         autoCount: viewStocks.filter((stock) => stock.boardKey === key).length,
@@ -421,6 +483,7 @@ export function TrackedBoardsWorkbench({
         sourceEndDate: record.endDate,
         status: "active",
         endedAt: null,
+        endReason: null,
         pinnedAt: null,
         createdAt: record.createdAt,
         autoCount: viewStocks.filter((stock) => stock.boardKey === board.boardKey).length,
@@ -513,31 +576,31 @@ export function TrackedBoardsWorkbench({
     (board) => board.isMainline && board.status === "active"
   )?.id ?? null;
   const defaultMainlineKey = useMemo(
-    () => pickDefaultMainline(view.registry, latestSnapshotDate),
-    [view.registry, latestSnapshotDate]
+    () => pickDefaultMainline(rangeRegistry, latestSnapshotDate),
+    [rangeRegistry, latestSnapshotDate]
   );
   const mainline = useMemo(
-    () => resolveMainline(view.registry, manualMainline, latestSnapshotDate),
-    [view.registry, manualMainline, latestSnapshotDate]
+    () => resolveMainline(rangeRegistry, manualMainline, latestSnapshotDate),
+    [rangeRegistry, manualMainline, latestSnapshotDate]
   );
   const mainlineSeries = useMemo(
     () =>
       buildSentimentCycle({
         days: snapshot.days.map((day) => day.date),
         boardKey: mainline.boardKey,
-        registry: view.registry,
+        registry: rangeRegistry,
         limitUpByDay: snapshot.limitUpByDay,
       }),
-    [snapshot.days, snapshot.limitUpByDay, mainline.boardKey, view.registry]
+    [snapshot.days, snapshot.limitUpByDay, mainline.boardKey, rangeRegistry]
   );
   const mainlineLabel = mainline.boardKey
     ? boardLabels[mainline.boardKey] ??
-      view.registry[mainline.boardKey]?.name ??
+      rangeRegistry[mainline.boardKey]?.name ??
       mainline.boardKey
     : "无（空窗期）";
   const defaultMainlineLabel = defaultMainlineKey
     ? boardLabels[defaultMainlineKey] ??
-      view.registry[defaultMainlineKey]?.name ??
+      rangeRegistry[defaultMainlineKey]?.name ??
       defaultMainlineKey
     : "无跟踪中板块";
   const mainlineOptions = useMemo(
@@ -567,7 +630,7 @@ export function TrackedBoardsWorkbench({
       if (!canPersist) return;
       try {
         const supabase = createClient();
-        const { error: rpcError } = await supabase.rpc("set_mainline_tracked_board", {
+        const { error: rpcError } = await rpcWithRetry(supabase, "set_mainline_tracked_board", {
           p_board_id: boardKey,
         });
         if (rpcError) throw rpcError;
@@ -596,6 +659,7 @@ export function TrackedBoardsWorkbench({
                 ...item,
                 status: "ended",
                 endedAt: now,
+                endReason: "manual",
                 isMainline: false,
                 updatedAt: now,
               }
@@ -605,17 +669,15 @@ export function TrackedBoardsWorkbench({
       if (!canPersist) return;
       try {
         const supabase = createClient();
-        const { error: rpcError } = await supabase.rpc("end_tracked_board", {
+        const { error: rpcError } = await rpcWithRetry(supabase, "end_tracked_board", {
           p_board_id: boardKey,
         });
         if (rpcError) throw rpcError;
       } catch (err) {
-        console.warn(
-          "[tracked] 结束跟踪失败：",
-          err instanceof Error ? err.message : err
-        );
+        const detail = err instanceof Error ? err.message : "";
+        console.warn("[tracked] 结束跟踪失败：", detail || err);
         setBoards(prev);
-        setError("结束跟踪失败，请稍后重试");
+        setError(detail ? `结束跟踪失败：${detail}` : "结束跟踪失败，请稍后重试");
       }
     },
     [boards, canPersist]
@@ -631,7 +693,13 @@ export function TrackedBoardsWorkbench({
       setBoards((current) =>
         current.map((item) =>
           item.id === boardKey
-            ? { ...item, status: "active", endedAt: null, updatedAt: now }
+            ? {
+                ...item,
+                status: "active",
+                endedAt: null,
+                endReason: null,
+                updatedAt: now,
+              }
             : item
         )
       );
@@ -667,7 +735,7 @@ export function TrackedBoardsWorkbench({
 
       try {
         const supabase = createClient();
-        const { error: rpcError } = await supabase.rpc("restore_tracked_board", {
+        const { error: rpcError } = await rpcWithRetry(supabase, "restore_tracked_board", {
           p_board_id: boardKey,
         });
         if (rpcError) throw rpcError;
@@ -720,7 +788,7 @@ export function TrackedBoardsWorkbench({
       if (!canPersist) return;
       try {
         const supabase = createClient();
-        const { error: rpcError } = await supabase.rpc("pin_tracked_board", {
+        const { error: rpcError } = await rpcWithRetry(supabase, "pin_tracked_board", {
           p_board_id: boardKey,
           p_pinned: pinned,
         });
@@ -749,7 +817,7 @@ export function TrackedBoardsWorkbench({
       if (!canPersist) return null;
       try {
         const supabase = createClient();
-        const { error: rpcError } = await supabase.rpc("rename_tracked_board", {
+        const { error: rpcError } = await rpcWithRetry(supabase, "rename_tracked_board", {
           p_board_id: boardKey,
           p_name: name,
         });
@@ -821,7 +889,7 @@ export function TrackedBoardsWorkbench({
       if (!canPersist) return null;
       try {
         const supabase = createClient();
-        const { error: rpcError } = await supabase.rpc("add_tracked_board_stock", {
+        const { error: rpcError } = await rpcWithRetry(supabase, "add_tracked_board_stock", {
           p_board_id: boardKey,
           p_thscode: input.thscode,
           p_name: input.name,
@@ -897,7 +965,7 @@ export function TrackedBoardsWorkbench({
       if (!canPersist) return null;
       try {
         const supabase = createClient();
-        const { error: rpcError } = await supabase.rpc("remove_tracked_board_stock", {
+        const { error: rpcError } = await rpcWithRetry(supabase, "remove_tracked_board_stock", {
           p_board_id: boardKey,
           p_thscode: thscode,
         });
@@ -932,7 +1000,7 @@ export function TrackedBoardsWorkbench({
       if (!canPersist) return null;
       try {
         const supabase = createClient();
-        const { error: rpcError } = await supabase.rpc("restore_tracked_board_stock", {
+        const { error: rpcError } = await rpcWithRetry(supabase, "restore_tracked_board_stock", {
           p_board_id: boardKey,
           p_thscode: thscode,
         });
@@ -1133,6 +1201,60 @@ export function TrackedBoardsWorkbench({
 
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
         <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 text-xs text-inkDim">
+            <span>显示最近</span>
+            <select
+              value={rangeId}
+              onChange={(event) =>
+                setRangeId(event.target.value as TimeRangePresetId)
+              }
+              aria-label="显示最近跟踪的板块时间范围"
+              className="rounded-md border border-line bg-surface px-1.5 py-0.5 text-xs leading-4 text-ink outline-none focus:border-accent/60"
+            >
+              {RANGE_OPTIONS.map((option) => (
+                <option key={option.id} value={option.id} title={option.title}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            <span>跟踪的板块</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMergeOpen(true)}
+            aria-haspopup="dialog"
+            title="按自己的理解把多个跟踪板块合成一个：临时合并只影响本人视图，永久合并为独立自定义板块"
+            className="rounded-md border border-line px-2 py-1 text-xs leading-4 text-inkMuted transition-colors hover:text-ink"
+          >
+            合并板块
+            {merged.merges.length > 0 ? `（${merged.merges.length}）` : ""}
+          </button>
+          {error ? <span className="text-xs text-red-500">{error}</span> : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs text-inkDim">筛选</span>
+            <div className="flex items-center gap-0.5">
+              {FILTER_OPTIONS.map((option) => {
+                const active = filter === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    onClick={() => setFilter(option.id)}
+                    aria-pressed={active}
+                    className={`rounded px-2 py-0.5 text-xs leading-4 transition-colors ${
+                      active
+                        ? "bg-accent/10 font-medium text-accent"
+                        : "text-inkMuted hover:bg-surface hover:text-ink"
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           <button
             type="button"
             onClick={() => setShowPower((prev) => !prev)}
@@ -1146,53 +1268,6 @@ export function TrackedBoardsWorkbench({
             {showPower ? "隐藏" : "显示"}
             周期演变图
           </button>
-          <button
-            type="button"
-            onClick={() => setMergeOpen(true)}
-            aria-haspopup="dialog"
-            title="按自己的理解把多个跟踪板块合成一个：临时合并只影响本人视图，永久合并为独立自定义板块"
-            className="rounded-md border border-line px-2 py-1 text-xs leading-4 text-inkMuted transition-colors hover:text-ink"
-          >
-            合并板块
-            {merged.merges.length > 0 ? `（${merged.merges.length}）` : ""}
-          </button>
-          <a
-            href="/workbench/discover"
-            onClick={(event) => {
-              event.preventDefault();
-              onViewDiscover?.();
-            }}
-            className="rounded-md border border-line px-2 py-1 text-xs leading-4 text-inkMuted transition-colors hover:text-ink"
-          >
-            去板块发现添加跟踪
-          </a>
-          <span className="text-xs text-inkDim" title="数据来源：同花顺扶摇">
-            同花顺 · {latestDate}
-          </span>
-          {error ? <span className="text-xs text-red-500">{error}</span> : null}
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="text-xs text-inkDim">筛选</span>
-          <div className="flex items-center gap-0.5">
-            {FILTER_OPTIONS.map((option) => {
-              const active = filter === option.id;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  onClick={() => setFilter(option.id)}
-                  aria-pressed={active}
-                  className={`rounded px-2 py-0.5 text-xs leading-4 transition-colors ${
-                    active
-                      ? "bg-accent/10 font-medium text-accent"
-                      : "text-inkMuted hover:bg-surface hover:text-ink"
-                  }`}
-                >
-                  {option.label}
-                </button>
-              );
-            })}
-          </div>
         </div>
       </div>
 
@@ -1215,9 +1290,9 @@ export function TrackedBoardsWorkbench({
         </div>
       ) : !hasGridContent ? (
         <div className="rounded-lg border border-dashed border-line px-6 py-16 text-center">
-          <p className="text-[15px] text-inkMuted">当前时间范围内无跟踪板块数据</p>
+          <p className="text-[15px] text-inkMuted">当前区间无跟踪板块数据</p>
           <p className="mt-2 text-[13px] text-inkDim">
-            可调整顶部时间范围查看更早的跟踪板块。
+            可调整「显示」区间查看更早的跟踪板块。
           </p>
         </div>
       ) : (

@@ -315,6 +315,8 @@ type Props = {
   filter?: "all" | "recognition";
   /** 融合产物：板块汇总（今日涨停家数 / 指标 tooltip） */
   boardMeta?: Record<string, BoardMetaSummary>;
+  /** 板块发现：连续 10 个交易日无新增成员的系统板块 key（展示「冷却」） */
+  systemCoolingBoardKeys?: string[];
   /** 是否在表格上方展示周期演变图 */
   showPower?: boolean;
   /** 个人手动辨识度标记，key = `${boardKey}|${thscode}` */
@@ -366,6 +368,7 @@ export function EchelonGrid({
   personalEnabled = true,
   filter = "all",
   boardMeta,
+  systemCoolingBoardKeys,
   showPower = false,
   initialMarks,
   marksUserId,
@@ -396,6 +399,10 @@ export function EchelonGrid({
     [trackedSourceBoardKeys]
   );
   const manualSet = useMemo(() => new Set(manualStockKeys ?? []), [manualStockKeys]);
+  const systemCoolingSet = useMemo(
+    () => new Set(systemCoolingBoardKeys ?? []),
+    [systemCoolingBoardKeys]
+  );
   const newGroupedDates = useMemo(
     () => new Set(days.slice(-2).map((day) => day.date)),
     [days]
@@ -1757,7 +1764,7 @@ export function EchelonGrid({
             const ended = isBoardEnded(group.key);
             const editable = canEditBoard(group.key);
             const isNew = isDiscover && Boolean(groupedDate && newGroupedDates.has(groupedDate));
-            const systemEnded = Boolean(meta?.endDate);
+            const systemCooling = systemCoolingSet.has(group.key);
             const trackedState = trackedSourceSet.has(group.key);
             const virtual = isVirtualGroup(group.key);
             const mergeGroup = mergeByGroupKey.get(mergeGroupKeyOf(group.key));
@@ -1825,16 +1832,28 @@ export function EchelonGrid({
                         <span className="flex shrink-0 items-start gap-1">
                           {isDiscover ? (
                             <span
+                              title={
+                                systemCooling
+                                  ? "连续 10 个交易日无新增成员股票"
+                                  : "最近 10 个交易日内有新增成员股票"
+                              }
                               className={`mt-0.5 shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[10px] font-medium leading-none ${
-                                systemEnded
+                                systemCooling
                                   ? "bg-line text-inkMuted"
                                   : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
                               }`}
                             >
-                              {systemEnded ? "已结束" : "进行中"}
+                              {systemCooling ? "冷却" : "热门"}
                             </span>
                           ) : (
                             <span
+                              title={
+                                info?.status === "ended"
+                                  ? "可右键恢复跟踪"
+                                  : info?.sourceEndDate
+                                    ? "连续 10 个交易日无新增股票将自动停止跟踪，可在结束后恢复"
+                                    : undefined
+                              }
                               className={`mt-0.5 shrink-0 whitespace-nowrap rounded px-1 py-0.5 text-[10px] font-medium leading-none ${
                                 info?.status === "ended"
                                   ? "bg-line text-inkMuted"
@@ -1844,7 +1863,11 @@ export function EchelonGrid({
                               }`}
                             >
                               {info?.status === "ended"
-                                ? "已结束跟踪"
+                                ? info.endReason === "manual"
+                                  ? "用户停止跟踪"
+                                  : info.endReason === "inactive_10d"
+                                    ? "自动停止跟踪"
+                                    : "已结束跟踪"
                                 : info?.sourceEndDate
                                   ? "原板块已结束"
                                   : "跟踪中"}
@@ -1887,7 +1910,11 @@ export function EchelonGrid({
                                   meta ? meta.latestCount : "-"
                                 }`
                             : info?.status === "ended"
-                              ? `已结束跟踪 · 保留数据 · 来源：${info.sourceName}`
+                              ? info.endReason === "inactive_10d"
+                                ? `连续 10 个交易日无新增股票，系统自动停止跟踪 · 保留数据 · 来源：${info.sourceName}`
+                                : info.endReason === "manual"
+                                  ? `用户停止跟踪 · 保留数据 · 来源：${info.sourceName}`
+                                  : `已结束跟踪 · 保留数据 · 来源：${info.sourceName}`
                               : info?.sourceEndDate
                                 ? `原板块已结束 · 继续跟踪 · 来源：${info.sourceName}`
                                 : `来源：板块发现 · ${info?.sourceName ?? meta?.name ?? boardName}`}

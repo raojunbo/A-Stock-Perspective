@@ -9,6 +9,7 @@ import {
 } from "@/lib/supabase/config";
 import { boardRowId } from "@/lib/board-label";
 import { parseLimitUpBoardStyle } from "@/lib/limit-up-style";
+import type { DiscoverMonthData } from "@/lib/boards/discover-month";
 import {
   THEME_STAGES,
   normalizeRecognition,
@@ -37,6 +38,7 @@ export type GlobalBoardData = {
   /** 当前登录用户 id；DEV_SKIP_AUTH / 未登录时为 null */
   userId: string | null;
   latestTradeDate: string | null;
+  earliestTradeDate: string | null;
 };
 
 export type TrackedBoardsPageData = GlobalBoardData & {
@@ -74,6 +76,7 @@ type BoardStockRow = {
   name: string;
   ticker: string | null;
   joined_date: string;
+  created_at: string | null;
 };
 
 type StockDailyPriceRow = {
@@ -109,6 +112,7 @@ type TrackedBoardRow = {
   name: string;
   status: string;
   ended_at: string | null;
+  end_reason: string | null;
   pinned_at: string | null;
   is_mainline: boolean;
   created_at: string;
@@ -186,11 +190,24 @@ function rowToPrice(row: StockDailyPriceRow): StockDailyPrice {
 const PAGE_SIZE = 1000;
 /** 行情取数窗口：覆盖 66 个交易日展示窗口，并额外预热连板数/活口 */
 const PRICE_WINDOW_DAYS = 120;
+/** 板块发现按月取数时，月初前额外预热的自然日数（连板/板块日度统计预热） */
+const DISCOVER_MONTH_WARMUP_DAYS = 45;
+
+const REGISTRY_COLUMNS =
+  "board_key, name, start_date, end_date, grouped_dates, created_at, updated_at";
+const BOARD_STOCK_COLUMNS = "board_key, thscode, name, ticker, joined_date, created_at";
+const PRICE_COLUMNS =
+  "thscode, trade_date, date_ms, ticker, open_price, high_price, low_price, close_price, prev_price, price_change, price_change_ratio_pct, volume, turnover, adjust, continue_day_cnt, limit_up_style, limit_up_time, open_times, seal_money, max_seal_money";
 
 function shiftDate(date: string, offsetDays: number): string {
   return new Date(Date.parse(`${date}T00:00:00Z`) + offsetDays * 86_400_000)
     .toISOString()
     .slice(0, 10);
+}
+
+function nextMonthOf(month: string): string {
+  const [year, m] = month.split("-").map(Number);
+  return m === 12 ? `${year + 1}-01` : `${year}-${String(m + 1).padStart(2, "0")}`;
 }
 
 type ReadClient = SupabaseClient;
@@ -255,6 +272,27 @@ async function fetchLatestTradeDate(
   }
 }
 
+async function fetchEarliestTradeDate(
+  supabase: ReadClient
+): Promise<string | null> {
+  try {
+    const { data, error } = await supabase
+      .from("stock_daily_prices")
+      .select("trade_date")
+      .order("trade_date", { ascending: true })
+      .limit(1);
+    if (error) throw error;
+    const row = (data ?? [])[0] as { trade_date?: string } | undefined;
+    return row?.trade_date ?? null;
+  } catch (error) {
+    console.warn(
+      "[boards/queries] 查询最早交易日失败：",
+      error instanceof Error ? error.message : error
+    );
+    return null;
+  }
+}
+
 async function getReadContext(): Promise<{
   supabase: ReadClient;
   userIdPromise: Promise<string | null>;
@@ -287,122 +325,213 @@ const EMPTY_GLOBAL: GlobalBoardData = {
   stockPricesByDay: {},
   userId: null,
   latestTradeDate: null,
+  earliestTradeDate: null,
 };
+
+function fetchRegistryRows(supabase: ReadClient): Promise<BoardRegistryRow[]> {
+  return safeQuery<BoardRegistryRow>("board_registry", (from, to, withCount) =>
+    supabase
+      .from("board_registry")
+      .select(REGISTRY_COLUMNS, withCount ? { count: "exact" } : undefined)
+      .order("board_key", { ascending: true })
+      .range(from, to)
+      .then((res) => ({
+        data: res.data as BoardRegistryRow[] | null,
+        error: res.error,
+        count: res.count,
+      }))
+  );
+}
+
+function fetchAllBoardStocks(supabase: ReadClient): Promise<BoardStockRow[]> {
+  return safeQuery<BoardStockRow>("board_stocks", (from, to, withCount) =>
+    supabase
+      .from("board_stocks")
+      .select(BOARD_STOCK_COLUMNS, withCount ? { count: "exact" } : undefined)
+      .order("board_key", { ascending: true })
+      .order("thscode", { ascending: true })
+      .range(from, to)
+      .then((res) => ({
+        data: res.data as BoardStockRow[] | null,
+        error: res.error,
+        count: res.count,
+      }))
+  );
+}
+
+/** 按板块实例读取成员（板块 key 较多时分块 in 查询） */
+async function fetchBoardStocksByKeys(
+  supabase: ReadClient,
+  boardKeys: string[]
+): Promise<BoardStockRow[]> {
+  if (boardKeys.length === 0) return [];
+  const CHUNK_SIZE = 25;
+  const chunks: string[][] = [];
+  for (let i = 0; i < boardKeys.length; i += CHUNK_SIZE) {
+    chunks.push(boardKeys.slice(i, i + CHUNK_SIZE));
+  }
+  const pages = await Promise.all(
+    chunks.map((chunk) =>
+      safeQuery<BoardStockRow>("board_stocks(in)", (from, to, withCount) =>
+        supabase
+          .from("board_stocks")
+          .select(BOARD_STOCK_COLUMNS, withCount ? { count: "exact" } : undefined)
+          .in("board_key", chunk)
+          .order("board_key", { ascending: true })
+          .order("thscode", { ascending: true })
+          .range(from, to)
+          .then((res) => ({
+            data: res.data as BoardStockRow[] | null,
+            error: res.error,
+            count: res.count,
+          }))
+      )
+    )
+  );
+  return pages.flat();
+}
+
+function fetchPriceRowsInRange(
+  supabase: ReadClient,
+  startDate: string,
+  endDate: string
+): Promise<StockDailyPriceRow[]> {
+  return safeQuery<StockDailyPriceRow>(
+    "stock_daily_prices",
+    (from, to, withCount) =>
+      supabase
+        .from("stock_daily_prices")
+        .select(PRICE_COLUMNS, withCount ? { count: "exact" } : undefined)
+        .gte("trade_date", startDate)
+        .lte("trade_date", endDate)
+        .order("trade_date", { ascending: true })
+        .order("thscode", { ascending: true })
+        .range(from, to)
+        .then((res) => ({
+          data: res.data as StockDailyPriceRow[] | null,
+          error: res.error,
+          count: res.count,
+        }))
+  );
+}
+
+function rowToBoardRecord(row: BoardRegistryRow): BoardRecord {
+  return {
+    boardKey: row.board_key,
+    name: row.name,
+    startDate: row.start_date,
+    endDate: row.end_date,
+    groupedDates: Array.isArray(row.grouped_dates) ? row.grouped_dates : [],
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToBoardStock(row: BoardStockRow): BoardStockRecord {
+  return {
+    boardKey: row.board_key,
+    thscode: row.thscode,
+    name: row.name,
+    ticker: row.ticker ?? row.thscode.split(".")[0],
+    joinedDate: row.joined_date,
+    createdAt: row.created_at ?? undefined,
+  };
+}
+
+function buildPricesByDay(
+  rows: StockDailyPriceRow[]
+): Record<string, Record<string, StockDailyPrice>> {
+  const stockPricesByDay: Record<string, Record<string, StockDailyPrice>> = {};
+  for (const row of rows) {
+    const price = rowToPrice(row);
+    if (!stockPricesByDay[price.tradeDate]) stockPricesByDay[price.tradeDate] = {};
+    stockPricesByDay[price.tradeDate][price.thscode] = price;
+  }
+  return stockPricesByDay;
+}
 
 export const loadGlobalBoardData = cache(async (): Promise<GlobalBoardData> => {
   const ctx = await getReadContext();
   if (!ctx) return EMPTY_GLOBAL;
   const { supabase, userIdPromise } = ctx;
 
-  const latestTradeDatePromise = fetchLatestTradeDate(supabase);
+  const [latestTradeDate, earliestTradeDate] = await Promise.all([
+    fetchLatestTradeDate(supabase),
+    fetchEarliestTradeDate(supabase),
+  ]);
 
-  const registryRowsPromise = safeQuery<BoardRegistryRow>(
-    "board_registry",
-    (from, to, withCount) =>
-      supabase
-        .from("board_registry")
-        .select(
-          "board_key, name, start_date, end_date, grouped_dates, created_at, updated_at",
-          withCount ? { count: "exact" } : undefined
+  const [registryRows, stockRows, priceRows, userId] = await Promise.all([
+    fetchRegistryRows(supabase),
+    fetchAllBoardStocks(supabase),
+    latestTradeDate
+      ? fetchPriceRowsInRange(
+          supabase,
+          shiftDate(latestTradeDate, -PRICE_WINDOW_DAYS),
+          latestTradeDate
         )
-        .order("board_key", { ascending: true })
-        .range(from, to)
-        .then((res) => ({
-          data: res.data as BoardRegistryRow[] | null,
-          error: res.error,
-          count: res.count,
-        }))
-  );
-  const boardStocksPromise = safeQuery<BoardStockRow>(
-    "board_stocks",
-    (from, to, withCount) =>
-      supabase
-        .from("board_stocks")
-        .select(
-          "board_key, thscode, name, ticker, joined_date",
-          withCount ? { count: "exact" } : undefined
-        )
-        .order("board_key", { ascending: true })
-        .order("thscode", { ascending: true })
-        .range(from, to)
-        .then((res) => ({
-          data: res.data as BoardStockRow[] | null,
-          error: res.error,
-          count: res.count,
-        }))
-  );
-  const priceRowsPromise: Promise<StockDailyPriceRow[]> = latestTradeDatePromise.then(
-    (latestDate) =>
-      latestDate
-        ? safeQuery<StockDailyPriceRow>(
-            "stock_daily_prices",
-            (from, to, withCount) =>
-              supabase
-                .from("stock_daily_prices")
-                .select(
-                  "thscode, trade_date, date_ms, ticker, open_price, high_price, low_price, close_price, prev_price, price_change, price_change_ratio_pct, volume, turnover, adjust, continue_day_cnt, limit_up_style, limit_up_time, open_times, seal_money, max_seal_money",
-                  withCount ? { count: "exact" } : undefined
-                )
-                .gte("trade_date", shiftDate(latestDate, -PRICE_WINDOW_DAYS))
-                .lte("trade_date", latestDate)
-                .order("trade_date", { ascending: true })
-                .order("thscode", { ascending: true })
-                .range(from, to)
-                .then((res) => ({
-                  data: res.data as StockDailyPriceRow[] | null,
-                  error: res.error,
-                  count: res.count,
-                }))
-          )
-        : Promise.resolve<StockDailyPriceRow[]>([])
-  );
-
-  const [registryRows, stockRows, priceRows, userId, latestTradeDate] =
-    await Promise.all([
-      registryRowsPromise,
-      boardStocksPromise,
-      priceRowsPromise,
-      userIdPromise,
-      latestTradeDatePromise,
-    ]);
+      : Promise.resolve<StockDailyPriceRow[]>([]),
+    userIdPromise,
+  ]);
 
   const registry: BoardRegistry = {};
   for (const row of registryRows) {
-    const record: BoardRecord = {
-      boardKey: row.board_key,
-      name: row.name,
-      startDate: row.start_date,
-      endDate: row.end_date,
-      groupedDates: Array.isArray(row.grouped_dates) ? row.grouped_dates : [],
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    };
+    const record = rowToBoardRecord(row);
     registry[record.boardKey] = record;
-  }
-
-  const boardStocks: BoardStockRecord[] = stockRows.map((row) => ({
-    boardKey: row.board_key,
-    thscode: row.thscode,
-    name: row.name,
-    ticker: row.ticker ?? row.thscode.split(".")[0],
-    joinedDate: row.joined_date,
-  }));
-
-  const stockPricesByDay: Record<string, Record<string, StockDailyPrice>> = {};
-  for (const row of priceRows) {
-    const price = rowToPrice(row);
-    if (!stockPricesByDay[price.tradeDate]) stockPricesByDay[price.tradeDate] = {};
-    stockPricesByDay[price.tradeDate][price.thscode] = price;
   }
 
   return {
     registry,
-    boardStocks,
-    stockPricesByDay,
+    boardStocks: stockRows.map(rowToBoardStock),
+    stockPricesByDay: buildPricesByDay(priceRows),
     userId,
     latestTradeDate,
+    earliestTradeDate,
   };
 });
+
+/**
+ * 板块发现：按成组月份读取数据（只取该月成组的板块实例、成员与窗口内行情）。
+ * 行情窗口为「月初前预热 45 天 ~ 月末」，历史月份不会带上之后的行情。
+ */
+export async function loadDiscoverMonthData(
+  month: string
+): Promise<DiscoverMonthData> {
+  const empty: DiscoverMonthData = {
+    month,
+    registry: {},
+    boardStocks: [],
+    stockPricesByDay: {},
+  };
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return empty;
+  const ctx = await getReadContext();
+  if (!ctx) return empty;
+  const { supabase } = ctx;
+
+  const monthStart = `${month}-01`;
+  const monthEnd = shiftDate(`${nextMonthOf(month)}-01`, -1);
+  const warmupStart = shiftDate(monthStart, -DISCOVER_MONTH_WARMUP_DAYS);
+
+  const registryRows = await fetchRegistryRows(supabase);
+  const registry: BoardRegistry = {};
+  for (const row of registryRows) {
+    const groupedDate = row.grouped_dates?.[0] ?? row.start_date;
+    if (!groupedDate || !groupedDate.startsWith(month)) continue;
+    const record = rowToBoardRecord(row);
+    registry[record.boardKey] = record;
+  }
+
+  const [stockRows, priceRows] = await Promise.all([
+    fetchBoardStocksByKeys(supabase, Object.keys(registry)),
+    fetchPriceRowsInRange(supabase, warmupStart, monthEnd),
+  ]);
+
+  return {
+    month,
+    registry,
+    boardStocks: stockRows.map(rowToBoardStock),
+    stockPricesByDay: buildPricesByDay(priceRows),
+  };
+}
 
 /** 当前用户 source_board_key -> 跟踪板块 id 映射（发现页「已跟踪」状态与跳转用） */
 const loadTrackedSourceMap = cache(
@@ -464,7 +593,7 @@ export const loadTrackedBoardsPageData = cache(
         supabase
           .from("user_tracked_boards")
           .select(
-            "id, source_board_key, source_name, source_start_date, source_grouped_date, source_end_date, name, status, ended_at, pinned_at, is_mainline, created_at, updated_at",
+            "id, source_board_key, source_name, source_start_date, source_grouped_date, source_end_date, name, status, ended_at, end_reason, pinned_at, is_mainline, created_at, updated_at",
             withCount ? { count: "exact" } : undefined
           )
           .eq("user_id", userId)
@@ -558,6 +687,10 @@ export const loadTrackedBoardsPageData = cache(
       name: row.name,
       status: row.status === "ended" ? "ended" : "active",
       endedAt: row.ended_at,
+      endReason:
+        row.end_reason === "manual" || row.end_reason === "inactive_10d"
+          ? row.end_reason
+          : null,
       pinnedAt: row.pinned_at,
       isMainline: Boolean(row.is_mainline),
       createdAt: row.created_at,
