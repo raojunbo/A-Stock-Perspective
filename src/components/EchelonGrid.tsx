@@ -36,6 +36,7 @@ import {
   buildDayColumns,
   collectWeekStages,
   compactCellText,
+  compactStockName,
   summarizeWeekCells,
   weeklyCellTooltip,
   type GridViewMode,
@@ -339,10 +340,17 @@ function CellContent({
     return (
       <div
         title={fullTitle || undefined}
-        className={`flex ${rowHeightClass} items-center justify-center border-b border-line/40 px-1`}
+        className={`flex ${rowHeightClass} flex-col items-center justify-center gap-0.5 border-b border-line/40 px-1`}
       >
         <span
-          className={`truncate text-[13px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
+          className={`max-w-full truncate text-[11px] leading-4 ${
+            colors?.subFg ?? "text-inkMuted"
+          }`}
+        >
+          {compactStockName(cell.name)}
+        </span>
+        <span
+          className={`max-w-full truncate text-[13px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
         >
           {compactCellText(cell)}
         </span>

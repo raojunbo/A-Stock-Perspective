@@ -174,6 +174,11 @@ export function summarizeWeekCells(
   return { strongest: strongest!, limitUpCount, weekCells };
 }
 
+/** 紧凑模式股票简称：取名称前两个字，方便窄列里认出股票 */
+export function compactStockName(name: string): string {
+  return name.trim().slice(0, 2) || name;
+}
+
 /** 紧凑模式单元格短文案：连板数 / 涨跌幅 */
 export function compactCellText(cell: CellDisplay): string {
   if (cell.isLimitUp) {
