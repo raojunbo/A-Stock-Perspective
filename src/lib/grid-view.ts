@@ -121,7 +121,7 @@ export function compactCellText(cell: CellDisplay): string {
   return cell.changePct >= 0 ? `+${pct}` : `-${pct}`;
 }
 
-/** 全景（极窄色块列）单元格文案：只保留极短字样，如 3板 / 首 / +5 */
+/** 全景（极窄色块列）单元格文案：只保留极短字样，如 3板 / 首 / 5.2（涨跌幅只取绝对值数值，不带正负号与百分号） */
 export function overviewCellText(cell: CellDisplay): string {
   if (cell.isLimitUp) {
     const board = cell.subline.split(" · ")[0]?.trim() ?? "";
@@ -132,7 +132,5 @@ export function overviewCellText(cell: CellDisplay): string {
     return board.replace("连板", "板");
   }
   if (cell.isLimitDown) return "跌";
-  const rounded = Math.round(cell.changePct);
-  if (rounded === 0) return "0";
-  return rounded > 0 ? `+${rounded}` : `${rounded}`;
+  return Math.abs(cell.changePct).toFixed(1);
 }
