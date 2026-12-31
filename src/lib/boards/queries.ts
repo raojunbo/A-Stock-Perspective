@@ -51,6 +51,8 @@ export type TrackedBoardsPageData = GlobalBoardData & {
   initialMarks: Record<string, Recognition>;
   /** 个人股票自定义顺序：trackedBoardId -> thscode 数组 */
   initialStockOrder: Record<string, string[]>;
+  /** 个人左侧板块自定义顺序：板块/分组 key 数组（按顺序） */
+  initialBoardOrder: string[];
   /** 个人板块周期阶段：trackedBoardId -> 交易日 -> 阶段 */
   initialStages: Record<string, Record<string, ThemeStageLabel>>;
 };
@@ -158,6 +160,11 @@ type TrackedStageRow = {
 type TrackedStockOrderRow = {
   tracked_board_id: string;
   thscode: string;
+  sort_index: number;
+};
+
+type TrackedBoardOrderRow = {
+  board_key: string;
   sort_index: number;
 };
 
@@ -645,6 +652,7 @@ export const loadTrackedBoardsPageData = cache(
       trackedStocks: [],
       initialMarks: {},
       initialStockOrder: {},
+      initialBoardOrder: [],
       initialStages: {},
     };
     const ctx = await getReadContext();
@@ -673,7 +681,8 @@ export const loadTrackedBoardsPageData = cache(
     if (boardRows.length === 0) return empty;
 
     const boardIds = boardRows.map((row) => row.id);
-    const [stockRows, markRows, stageRows, orderRows] = await Promise.all([
+    const [stockRows, markRows, stageRows, orderRows, boardOrderRows] =
+      await Promise.all([
       safeQuery<TrackedBoardStockRow>("user_tracked_board_stocks", (from, to, withCount) =>
         supabase
           .from("user_tracked_board_stocks")
@@ -735,6 +744,25 @@ export const loadTrackedBoardsPageData = cache(
             .range(from, to)
             .then((res) => ({
               data: res.data as TrackedStockOrderRow[] | null,
+              error: res.error,
+              count: res.count,
+            }))
+      ),
+      safeQuery<TrackedBoardOrderRow>(
+        "user_tracked_board_order",
+        (from, to, withCount) =>
+          supabase
+            .from("user_tracked_board_order")
+            .select(
+              "board_key, sort_index",
+              withCount ? { count: "exact" } : undefined
+            )
+            .eq("user_id", userId)
+            .order("sort_index", { ascending: true })
+            .order("board_key", { ascending: true })
+            .range(from, to)
+            .then((res) => ({
+              data: res.data as TrackedBoardOrderRow[] | null,
               error: res.error,
               count: res.count,
             }))
@@ -803,6 +831,7 @@ export const loadTrackedBoardsPageData = cache(
       trackedStocks,
       initialMarks,
       initialStockOrder,
+      initialBoardOrder: boardOrderRows.map((row) => row.board_key),
       initialStages,
     };
   }

@@ -102,6 +102,7 @@ const RECOGNITION_TAG_CLASS: Record<Recognition, string> = {
 const RECOGNITION_STORAGE_KEY = "echelon-recognition-v1";
 const FAVORITES_STORAGE_KEY = "echelon-board-favorites-v1";
 const STOCK_ORDER_STORAGE_KEY = "echelon-stock-order-v1";
+const BOARD_ORDER_STORAGE_KEY = "echelon-board-order-v1";
 const STAGE_STORAGE_KEY = "echelon-board-stages-v1";
 /** 远端周期阶段写入失败标记（表未建/网络异常时置位，下次加载用本地镜像兜底恢复） */
 const STAGE_SYNC_FAILED_KEY = "echelon-board-stages-sync-failed-v1";
@@ -507,6 +508,8 @@ type Props = {
   initialFavorites?: string[];
   /** 当前用户板块内股票自定义顺序（boardKey -> thscode 数组）；无用户时降级为本地 localStorage */
   initialStockOrder?: Record<string, string[]>;
+  /** 当前用户左侧板块自定义顺序（板块/分组 key 数组）；无用户时降级为本地 localStorage */
+  initialBoardOrder?: string[];
   /** 当前用户手填的板块周期阶段（boardKey -> 交易日 -> 阶段）；无用户时降级为本地 localStorage */
   initialStages?: Record<string, Record<string, ThemeStageLabel>>;
   /** 每日行情（stock_daily_prices）：个股日 K 图表数据源 */
@@ -556,6 +559,7 @@ export function EchelonGrid({
   markTargetsByRow,
   initialFavorites,
   initialStockOrder,
+  initialBoardOrder,
   initialStages,
   stockPricesByDay,
   keyboardEnabled = true,
@@ -927,16 +931,54 @@ export function EchelonGrid({
     }
   }, [stockOrder, stockOrderReady, canPersistRemote, personalOn]);
 
-  const groups = useMemo(() => {
-    if (filter === "all") return themeGroups;
-    const keep = (row: GridRow) => Boolean(recognition[row.id]);
-    return themeGroups
-      .map((group) => ({
-        key: group.key,
-        rows: group.rows.filter(keep),
-      }))
-      .filter((group) => group.rows.length > 0);
-  }, [themeGroups, filter, recognition]);
+  const [boardOrder, setBoardOrder] = useState<string[]>(() => [
+    ...new Set(
+      (initialBoardOrder ?? []).filter(
+        (key): key is string => typeof key === "string" && key !== ""
+      )
+    ),
+  ]);
+  const boardOrderRef = useRef(boardOrder);
+
+  useEffect(() => {
+    boardOrderRef.current = boardOrder;
+  }, [boardOrder]);
+
+  const [boardOrderReady, setBoardOrderReady] = useState(false);
+  useEffect(() => {
+    if (!personalOn) {
+      setBoardOrderReady(true);
+      return;
+    }
+    try {
+      const raw = window.localStorage.getItem(BOARD_ORDER_STORAGE_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const restored = parsed.filter(
+            (key): key is string => typeof key === "string" && key !== ""
+          );
+          // 服务端初始排序优先；服务端为空（如表未建）时用本地镜像兜底恢复
+          setBoardOrder((prev) => (prev.length > 0 ? prev : restored));
+        }
+      }
+    } catch {
+      // 本地板块排序记录损坏时忽略
+    }
+    setBoardOrderReady(true);
+  }, [personalOn]);
+
+  useEffect(() => {
+    if (!personalOn || !boardOrderReady) return;
+    try {
+      window.localStorage.setItem(
+        BOARD_ORDER_STORAGE_KEY,
+        JSON.stringify(boardOrder)
+      );
+    } catch {
+      // 隐私模式等无法写入时忽略
+    }
+  }, [boardOrder, boardOrderReady, personalOn]);
 
   const isBoardEnded = useCallback(
     (groupKey: string) => trackedBoardInfo?.[groupKey]?.status === "ended",
@@ -973,9 +1015,10 @@ export function EchelonGrid({
 
   /**
    * 板块发现：固定按成组日倒序（最新在上），同成组日按名称；
-   * 我的跟踪：未结束跟踪全部在上、已结束全部在下；组内置顶优先，再按创建/结束时间倒序。
+   * 我的跟踪：优先按用户自定义板块顺序；未排序的新板块按未结束在上、已结束在下，
+   * 组内置顶优先，再按创建/结束时间倒序，追加在末尾。
    */
-  const sortedGroups = useMemo(() => {
+  const allSortedGroups = useMemo(() => {
     const startOf = (key: string) => {
       const meta = boardMeta?.[key];
       return (
@@ -991,7 +1034,7 @@ export function EchelonGrid({
       boardMeta?.[key]?.name ??
       trackedBoardInfo?.[key]?.sourceName ??
       key;
-    return [...groups].sort((a, b) => {
+    const sorted = [...themeGroups].sort((a, b) => {
       if (isDiscover) {
         const rankA = boardMeta?.[a.key]?.rank;
         const rankB = boardMeta?.[b.key]?.rank;
@@ -1023,7 +1066,49 @@ export function EchelonGrid({
       if (timeA !== timeB) return timeB.localeCompare(timeA);
       return nameOf(a.key).localeCompare(nameOf(b.key), "zh-Hans-CN");
     });
-  }, [groups, isDiscover, followedSet, boardMeta, trackedBoardInfo, lifecycleMap]);
+    if (isDiscover || boardOrder.length === 0) return sorted;
+    const rank = new Map<string, number>();
+    boardOrder.forEach((key, index) => {
+      if (!rank.has(key)) rank.set(key, index);
+    });
+    const last = Number.MAX_SAFE_INTEGER;
+    return sorted
+      .map((group, index) => ({
+        group,
+        index,
+        rank: rank.get(group.key) ?? last,
+      }))
+      .sort((a, b) => a.rank - b.rank || a.index - b.index)
+      .map((item) => item.group);
+  }, [
+    themeGroups,
+    isDiscover,
+    followedSet,
+    boardMeta,
+    trackedBoardInfo,
+    lifecycleMap,
+    boardOrder,
+  ]);
+
+  const sortedGroups = useMemo(() => {
+    if (filter === "all") return allSortedGroups;
+    const keep = (row: GridRow) => Boolean(recognition[row.id]);
+    return allSortedGroups
+      .map((group) => ({
+        key: group.key,
+        rows: group.rows.filter(keep),
+      }))
+      .filter((group) => group.rows.length > 0);
+  }, [allSortedGroups, filter, recognition]);
+
+  const allSortedKeys = useMemo(
+    () => allSortedGroups.map((group) => group.key),
+    [allSortedGroups]
+  );
+  const allSortedKeysRef = useRef<string[]>(allSortedKeys);
+  useEffect(() => {
+    allSortedKeysRef.current = allSortedKeys;
+  }, [allSortedKeys]);
 
   /** 当前选中的股票（按板块 + 代码定位，同一只股票可属于多个板块） */
   const [selected, setSelected] = useState<{
@@ -1533,6 +1618,190 @@ export function EchelonGrid({
     return () => stockDragCleanupRef.current?.();
   }, []);
 
+  /** 更新左侧板块顺序（保留被筛选隐藏的板块位置，与股票排序一致） */
+  const updateBoardOrder = (visibleOrder: string[]) => {
+    const baseKeys =
+      allSortedKeysRef.current.length > 0
+        ? allSortedKeysRef.current
+        : boardOrderRef.current;
+    const visibleSet = new Set(visibleOrder);
+    const iterator = visibleOrder[Symbol.iterator]();
+    const nextFull = baseKeys.map((key) => {
+      if (!visibleSet.has(key)) return key;
+      const next = iterator.next();
+      return next.done ? key : next.value;
+    });
+    boardOrderRef.current = nextFull;
+    setBoardOrder(nextFull);
+  };
+
+  const persistBoardOrder = async (orderedKeys: string[]) => {
+    if (!canPersistRemote || !marksUserId || orderedKeys.length === 0) return;
+    try {
+      const supabase = createClient();
+      const now = new Date().toISOString();
+      const { error } = await supabase
+        .from("user_tracked_board_order")
+        .upsert(
+          orderedKeys.map((boardKey, index) => ({
+            user_id: marksUserId,
+            board_key: boardKey,
+            sort_index: index,
+            updated_at: now,
+          })),
+          { onConflict: "user_id,board_key" }
+        );
+      if (error) console.warn("[board-order] 保存板块排序失败：", error.message);
+    } catch (error) {
+      console.warn(
+        "[board-order] 板块排序写入异常：",
+        error instanceof Error ? error.message : error
+      );
+    }
+  };
+
+  const [draggingBoard, setDraggingBoard] = useState<string | null>(null);
+  const boardDragRef = useRef<{
+    pointerId: number;
+    boardKey: string;
+    startX: number;
+    startY: number;
+    moved: boolean;
+    lifted: boolean;
+    visibleIds: string[];
+  } | null>(null);
+  const boardDragCleanupRef = useRef<(() => void) | null>(null);
+  const boardPressTimerRef = useRef<number | null>(null);
+  const suppressBoardClickRef = useRef(false);
+
+  /** 长按板块标题行后拖动：与股票行一致，长按生效前按普通点击处理 */
+  const startBoardDrag = (
+    event: React.PointerEvent<HTMLElement>,
+    boardKey: string
+  ) => {
+    if (isDiscover) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const target = event.target as Element | null;
+    if (target?.closest("[data-board-action]")) return;
+    boardDragCleanupRef.current?.();
+    const captureEl = event.currentTarget;
+    const pointerId = event.pointerId;
+    boardDragRef.current = {
+      pointerId,
+      boardKey,
+      startX: event.clientX,
+      startY: event.clientY,
+      moved: false,
+      lifted: false,
+      visibleIds: [],
+    };
+
+    const clearPressTimer = () => {
+      if (boardPressTimerRef.current !== null) {
+        window.clearTimeout(boardPressTimerRef.current);
+        boardPressTimerRef.current = null;
+      }
+    };
+
+    const suppressClickBriefly = () => {
+      suppressBoardClickRef.current = true;
+      window.setTimeout(() => {
+        suppressBoardClickRef.current = false;
+      }, 80);
+    };
+
+    const cleanup = () => {
+      clearPressTimer();
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      boardDragCleanupRef.current = null;
+    };
+
+    const lift = () => {
+      const drag = boardDragRef.current;
+      if (!drag || drag.lifted) return;
+      boardPressTimerRef.current = null;
+      drag.lifted = true;
+      try {
+        captureEl.setPointerCapture(pointerId);
+      } catch {
+        // 不支持指针捕获时仍依赖 window 监听
+      }
+      setDraggingBoard(drag.boardKey);
+      try {
+        navigator.vibrate?.(8);
+      } catch {
+        // 不支持振动时忽略
+      }
+    };
+
+    boardPressTimerRef.current = window.setTimeout(lift, STOCK_LONG_PRESS_MS);
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const drag = boardDragRef.current;
+      if (!drag || drag.pointerId !== moveEvent.pointerId) return;
+      if (!drag.lifted) {
+        if (
+          Math.abs(moveEvent.clientX - drag.startX) > STOCK_PRESS_MOVE_TOLERANCE ||
+          Math.abs(moveEvent.clientY - drag.startY) > STOCK_PRESS_MOVE_TOLERANCE
+        ) {
+          cleanup();
+          boardDragRef.current = null;
+          suppressClickBriefly();
+        }
+        return;
+      }
+      if (!drag.moved) drag.moved = true;
+      const scrollEl = labelScrollRef.current;
+      if (!scrollEl) return;
+      const sections = Array.from(
+        scrollEl.querySelectorAll<HTMLElement>("section[data-board-key]")
+      );
+      const others = sections.filter(
+        (el) => el.dataset.boardKey !== drag.boardKey
+      );
+      let insertAt = others.length;
+      for (let index = 0; index < others.length; index += 1) {
+        const rect = others[index].getBoundingClientRect();
+        if (moveEvent.clientY < rect.top + rect.height / 2) {
+          insertAt = index;
+          break;
+        }
+      }
+      const nextIds = others
+        .map((el) => el.dataset.boardKey ?? "")
+        .filter((key) => key !== "");
+      nextIds.splice(insertAt, 0, drag.boardKey);
+      if (nextIds.join("\u0000") === drag.visibleIds.join("\u0000")) return;
+      drag.visibleIds = nextIds;
+      updateBoardOrder(nextIds);
+    };
+
+    const onEnd = (endEvent: PointerEvent) => {
+      const drag = boardDragRef.current;
+      if (!drag || drag.pointerId !== endEvent.pointerId) return;
+      cleanup();
+      boardDragRef.current = null;
+      setDraggingBoard(null);
+      if (!drag.lifted) return;
+      // 已长按浮动：抑制这次抬起产生的 click，避免误触发折叠
+      suppressClickBriefly();
+      if (!drag.moved) return;
+      const ordered = boardOrderRef.current;
+      if (ordered.length > 0) persistBoardOrder(ordered);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+    boardDragCleanupRef.current = cleanup;
+  };
+
+  useEffect(() => {
+    return () => boardDragCleanupRef.current?.();
+  }, []);
+
   /** 置顶 / 取消置顶：只对个人跟踪板块生效 */
   const toggleFavorite = (groupKey: string) => {
     if (!personalOn || isVirtualGroup(groupKey)) return;
@@ -1542,6 +1811,17 @@ export function EchelonGrid({
         ? prev.filter((key) => key !== groupKey)
         : [...new Set([...prev, groupKey])]
     );
+    if (!wasFollowed) {
+      // 置顶即移到自定义板块顺序最前并持久化
+      const base =
+        boardOrderRef.current.length > 0
+          ? boardOrderRef.current
+          : allSortedKeysRef.current;
+      const next = [groupKey, ...base.filter((key) => key !== groupKey)];
+      boardOrderRef.current = next;
+      setBoardOrder(next);
+      void persistBoardOrder(next);
+    }
     onTogglePinBoard?.(groupKey, !wasFollowed);
   };
 
@@ -2036,7 +2316,7 @@ export function EchelonGrid({
             : "max-h-[calc(100vh-10rem)]"
         }`}
       >
-        {filter !== "all" && groups.length === 0 ? (
+        {filter !== "all" && sortedGroups.length === 0 ? (
           <div className="flex-1 px-6 py-16 text-center">
             <p className="text-[15px] text-inkMuted">暂无辨识度标记</p>
             <p className="mt-2 text-[13px] text-inkDim">
@@ -2102,16 +2382,33 @@ export function EchelonGrid({
                 className={`border-b border-line/80 ${ended ? "opacity-75" : ""}`}
               >
                 <div
-                  className={`relative flex ${density.headHeightClass} items-stretch bg-surface/90 hover:bg-line/80`}
+                  className={`relative flex ${density.headHeightClass} items-stretch bg-surface/90 hover:bg-line/80 ${
+                    isDiscover ? "" : "select-none"
+                  } ${
+                    draggingBoard === group.key
+                      ? "z-30 cursor-grabbing bg-accent/15 ring-2 ring-inset ring-accent/70"
+                      : ""
+                  }`}
                   onMouseEnter={() => setHoveredGroupKey(group.key)}
                   onMouseLeave={() =>
                     setHoveredGroupKey((prev) => (prev === group.key ? null : prev))
                   }
                   onContextMenu={(event) => openBoardMenu(group.key, boardName, event)}
+                  onPointerDown={
+                    isDiscover
+                      ? undefined
+                      : (event) => startBoardDrag(event, group.key)
+                  }
                 >
                 <button
                   type="button"
-                  onClick={() => toggleTheme(group.key)}
+                  onClick={() => {
+                    if (suppressBoardClickRef.current) {
+                      suppressBoardClickRef.current = false;
+                      return;
+                    }
+                    toggleTheme(group.key);
+                  }}
                   className="flex h-full min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 pr-16 text-left"
                 >
                     <span className="flex w-full min-w-0 items-start gap-1.5">
@@ -2121,7 +2418,11 @@ export function EchelonGrid({
                       <span className="flex min-w-0 flex-1 flex-wrap items-start gap-x-1 gap-y-0.5">
                         <span
                           className="min-w-0 max-w-full truncate text-[15px] font-semibold leading-5 text-amber-800 dark:text-accent"
-                          title={tooltip}
+                          title={
+                            isDiscover
+                              ? tooltip
+                              : `${tooltip}；长按拖动调整板块顺序`
+                          }
                         >
                           {boardName}
                         </span>
@@ -2279,6 +2580,7 @@ export function EchelonGrid({
                 {isDiscover ? (
                   <button
                     type="button"
+                    data-board-action
                     onClick={(event) => {
                       event.stopPropagation();
                       if (trackedState) onOpenTrackedBoard?.(group.key);
@@ -2297,6 +2599,7 @@ export function EchelonGrid({
                     {!virtual && info?.status !== "ended" ? (
                       <button
                         type="button"
+                        data-board-action
                         onClick={(event) => {
                           event.stopPropagation();
                           onManageStocks?.(group.key);
@@ -2309,6 +2612,7 @@ export function EchelonGrid({
                     {personalOn && !ended && !virtual ? (
                       <button
                         type="button"
+                        data-board-action
                         onClick={(event) => {
                           event.stopPropagation();
                           toggleFavorite(group.key);

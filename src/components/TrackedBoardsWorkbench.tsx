@@ -73,6 +73,7 @@ type Props = {
   initialMarks: Record<string, Recognition>;
   initialStages: Record<string, Record<string, ThemeStageLabel>>;
   initialStockOrder: Record<string, string[]>;
+  initialBoardOrder: string[];
   userId: string | null;
   focusBoardId?: string;
   /** 去板块发现：由 Tabs 容器切到发现 tab */
@@ -157,6 +158,7 @@ export function TrackedBoardsWorkbench({
   initialMarks,
   initialStages,
   initialStockOrder,
+  initialBoardOrder,
   userId,
   focusBoardId,
   onViewDiscover,
@@ -1346,6 +1348,7 @@ export function TrackedBoardsWorkbench({
           marksUserId={userId}
           initialFavorites={displayFavorites}
           initialStockOrder={initialStockOrder}
+          initialBoardOrder={initialBoardOrder}
           initialStages={initialStages}
           merges={displayGroups}
           markTargetsByRow={markTargetsByRow}

@@ -203,6 +203,15 @@ create table if not exists public.user_tracked_board_stock_order (
   primary key (tracked_board_id, thscode)
 );
 
+-- 左侧板块自定义顺序（按用户维度；board_key 可为跟踪板块 id 或合并分组虚拟 key）
+create table if not exists public.user_tracked_board_order (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  board_key text not null,
+  sort_index int not null,
+  updated_at timestamptz not null default now(),
+  primary key (user_id, board_key)
+);
+
 -- RLS：user_tracked_boards 只提供 select/insert/update（不提供 delete，保证跟踪板块不可删除）
 alter table public.user_tracked_boards enable row level security;
 
@@ -384,6 +393,24 @@ create policy "user_tracked_board_stock_order_delete_own" on public.user_tracked
 
 grant select, insert, update, delete on public.user_tracked_board_stock_order to authenticated;
 grant all on public.user_tracked_board_stock_order to service_role;
+
+alter table public.user_tracked_board_order enable row level security;
+
+drop policy if exists "user_tracked_board_order_select_own" on public.user_tracked_board_order;
+create policy "user_tracked_board_order_select_own" on public.user_tracked_board_order
+  for select using (auth.uid() = user_id);
+drop policy if exists "user_tracked_board_order_insert_own" on public.user_tracked_board_order;
+create policy "user_tracked_board_order_insert_own" on public.user_tracked_board_order
+  for insert with check (auth.uid() = user_id);
+drop policy if exists "user_tracked_board_order_update_own" on public.user_tracked_board_order;
+create policy "user_tracked_board_order_update_own" on public.user_tracked_board_order
+  for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists "user_tracked_board_order_delete_own" on public.user_tracked_board_order;
+create policy "user_tracked_board_order_delete_own" on public.user_tracked_board_order
+  for delete using (auth.uid() = user_id);
+
+grant select, insert, update, delete on public.user_tracked_board_order to authenticated;
+grant all on public.user_tracked_board_order to service_role;
 
 -- ----------------------------------------------------------------------------
 -- 用户操作 RPC（security invoker，依赖 RLS；只授权 authenticated）

@@ -225,6 +225,7 @@ export function WorkbenchTabs({
           initialMarks={boards.initialMarks}
           initialStages={boards.initialStages}
           initialStockOrder={boards.initialStockOrder}
+          initialBoardOrder={boards.initialBoardOrder}
           userId={boards.userId}
           focusBoardId={focusBoardId ?? undefined}
           onViewDiscover={() => switchTab("discover")}
