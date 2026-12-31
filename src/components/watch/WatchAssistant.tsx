@@ -43,6 +43,15 @@ import { WatchWidget } from "@/components/watch/WatchWidget";
 /** 本地模式下的辨识度标记存储键（与板块跟踪页 EchelonGrid 一致） */
 const LOCAL_RECOGNITION_STORAGE_KEY = "echelon-recognition-v1";
 
+/** 辨识度标签配色（与板块跟踪页 EchelonGrid 一致） */
+const RECOGNITION_TAG_CLASS: Record<Recognition, string> = {
+  总龙头: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+  板块龙: "bg-orange-500/15 text-orange-700 dark:text-orange-300",
+  卡位龙1: "bg-sky-500/15 text-sky-700 dark:text-sky-300",
+  卡位龙2: "bg-violet-500/15 text-violet-700 dark:text-violet-300",
+  卡位龙3: "bg-teal-500/15 text-teal-700 dark:text-teal-300",
+};
+
 type DocumentPictureInPicture = {
   window: Window | null;
   requestWindow(options?: { width?: number; height?: number }): Promise<Window>;
@@ -335,6 +344,53 @@ export function WatchAssistant({
     });
   };
 
+  /** 板块内已标记辨识度的股票（总龙头/板块龙/卡位龙1~3） */
+  const leadersInGroup = (group: WatchBoardGroup) =>
+    group.stocks.filter((stock) => stock.isLeader);
+
+  /** 该板块当前是否处于「只选辨识度」：板块勾选、辨识度股票全选、其余股票全不选 */
+  const isLeadersOnly = (group: WatchBoardGroup) => {
+    if (leadersInGroup(group).length === 0) return false;
+    if (excludedBoards.has(group.boardKey)) return false;
+    return group.stocks.every((stock) => {
+      const excluded = excludedStocks.has(
+        stockSelectionKey(group.boardKey, stock.thscode)
+      );
+      return stock.isLeader ? !excluded : excluded;
+    });
+  };
+
+  /** 只盯该板块的辨识度股票；再次点击恢复该板块全部股票 */
+  const toggleLeadersOnly = (group: WatchBoardGroup) => {
+    const leaders = leadersInGroup(group);
+    if (leaders.length === 0) return;
+    const active = isLeadersOnly(group);
+    const leaderKeys = leaders.map((stock) =>
+      stockSelectionKey(group.boardKey, stock.thscode)
+    );
+    const otherKeys = group.stocks
+      .filter((stock) => !stock.isLeader)
+      .map((stock) => stockSelectionKey(group.boardKey, stock.thscode));
+    setSelection((prev) => {
+      if (active) {
+        const allKeys = new Set([...leaderKeys, ...otherKeys]);
+        return {
+          boards: prev.boards.filter((key) => key !== group.boardKey),
+          stocks: prev.stocks.filter((key) => !allKeys.has(key)),
+        };
+      }
+      return {
+        boards: prev.boards.filter((key) => key !== group.boardKey),
+        stocks: [
+          ...new Set([
+            ...prev.stocks.filter((key) => !leaderKeys.includes(key)),
+            ...otherKeys,
+          ]),
+        ],
+      };
+    });
+  };
+
   const unselectAll = () =>
     setSelection({
       boards: groups.map((group) => group.boardKey),
@@ -491,7 +547,7 @@ export function WatchAssistant({
           <div className="flex flex-col gap-0.5">
             <h2 className="text-sm font-medium text-ink">自动盯盘范围</h2>
             <p className="text-xs leading-5 text-inkMuted">
-              来自「板块跟踪」的板块与股票，与跟踪页同一视角（临时合并、自定义板块均按用户合并后的板块展示），默认全部勾选；小窗中板块用「跟进 + 板块名」伪装成待办事项、股票用「股票名 + 对接/整理…」伪装成任务，取消勾选的板块会连同其股票一起停止盯盘。
+              来自「板块跟踪」的板块与股票，与跟踪页同一视角（临时合并、自定义板块均按用户合并后的板块展示），默认全部勾选；小窗中板块用「跟进 + 板块名」伪装成待办事项、股票用「股票名 + 对接/整理…」伪装成任务，取消勾选的板块会连同其股票一起停止盯盘；板块行右侧可点「选中辨识度」，只盯该板块在跟踪页标记了辨识度（总龙头/板块龙/卡位龙）的股票。
               小窗只显示别名和数字，股票现价在交易时段每 3 秒刷新（接口限流时自动退避），板块为最新盘后简略数据
               {latestDate ? `（${latestDate}）` : ""}。
             </p>
@@ -547,6 +603,11 @@ export function WatchAssistant({
             <ul className="divide-y divide-line/60">
               {filteredGroups.map((group) => {
                 const state = boardState(group);
+                // 搜索时列表只展示匹配股票，「选中辨识度」需按完整板块计算
+                const fullGroup =
+                  groups.find((item) => item.boardKey === group.boardKey) ?? group;
+                const leaders = leadersInGroup(fullGroup);
+                const leadersOnly = isLeadersOnly(fullGroup);
                 const includedCount = group.stocks.filter(
                   (stock) =>
                     !excludedStocks.has(stockSelectionKey(group.boardKey, stock.thscode))
@@ -554,26 +615,47 @@ export function WatchAssistant({
                 const brief = group.boardBrief;
                 return (
                   <li key={group.boardKey} className="px-3 py-2">
-                    <label className="flex cursor-pointer items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={state.all}
-                        ref={(el) => {
-                          if (el) el.indeterminate = !state.all && !state.none;
-                        }}
-                        onChange={() => toggleBoard(group)}
-                        className="h-3.5 w-3.5 shrink-0 accent-accent"
-                      />
-                      <span className="truncate text-xs font-medium text-ink">{group.boardLabel}</span>
-                      <span className="shrink-0 text-[11px] text-inkDim">
-                        {includedCount}/{group.stocks.length} 只
-                      </span>
+                    <div className="flex items-center gap-2">
+                      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={state.all}
+                          ref={(el) => {
+                            if (el) el.indeterminate = !state.all && !state.none;
+                          }}
+                          onChange={() => toggleBoard(group)}
+                          className="h-3.5 w-3.5 shrink-0 accent-accent"
+                        />
+                        <span className="truncate text-xs font-medium text-ink">{group.boardLabel}</span>
+                        <span className="shrink-0 text-[11px] text-inkDim">
+                          {includedCount}/{group.stocks.length} 只
+                        </span>
+                      </label>
+                      {leaders.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleLeadersOnly(fullGroup)}
+                          aria-pressed={leadersOnly}
+                          title={
+                            leadersOnly
+                              ? "再次点击恢复该板块全部股票"
+                              : `只盯该板块标记了辨识度的 ${leaders.length} 只股票`
+                          }
+                          className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-4 transition-colors ${
+                            leadersOnly
+                              ? "border-accent/40 bg-accent/10 text-accent"
+                              : "border-line text-inkMuted hover:text-ink"
+                          }`}
+                        >
+                          选中辨识度（{leaders.length}）
+                        </button>
+                      ) : null}
                       {brief ? (
-                        <span className="ml-auto shrink-0 text-[11px] text-inkDim">
+                        <span className="shrink-0 text-[11px] text-inkDim">
                           涨停 {brief.limitUpCount} · 最高 {brief.maxBoard} 板 · 活口 {brief.aliveCount}
                         </span>
                       ) : null}
-                    </label>
+                    </div>
                     {group.stocks.length === 0 ? (
                       <p className="py-1 pl-6 text-[11px] text-inkDim">该板块暂无生效股票</p>
                     ) : (
@@ -591,6 +673,13 @@ export function WatchAssistant({
                                 />
                                 <span className="truncate">{stock.stockName}</span>
                                 <span className="shrink-0 text-[11px] text-inkDim">{stock.ticker}</span>
+                                {stock.recognition ? (
+                                  <span
+                                    className={`shrink-0 rounded px-1 text-[10px] leading-4 ${RECOGNITION_TAG_CLASS[stock.recognition]}`}
+                                  >
+                                    {stock.recognition}
+                                  </span>
+                                ) : null}
                               </label>
                             </li>
                           );

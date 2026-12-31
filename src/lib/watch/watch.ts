@@ -37,6 +37,8 @@ export type WatchStockOption = {
   thscode: string;
   stockName: string;
   ticker: string;
+  /** 在板块跟踪里标记的辨识度（总龙头/板块龙/卡位龙1~3），未标记为 null */
+  recognition: Recognition | null;
   /** 是否在板块跟踪里被标为龙头（总龙头/板块龙/卡位龙） */
   isLeader: boolean;
   initialPrice: number | null;
@@ -267,11 +269,13 @@ export function buildWatchGroups(input: {
     const stocks = (stocksByBoard.get(boardKey) ?? [])
       .map((stock) => {
         const price = latestPrices?.[stock.thscode];
+        const recognition = viewMarks[`${boardKey}|${stock.thscode}`] ?? null;
         return {
           thscode: stock.thscode,
           stockName: stock.name,
           ticker: stock.ticker || stock.thscode.split(".")[0],
-          isLeader: Boolean(viewMarks[`${boardKey}|${stock.thscode}`]),
+          recognition,
+          isLeader: Boolean(recognition),
           initialPrice: price && price.closePrice > 0 ? price.closePrice : null,
           initialChangePct: price ? price.priceChangeRatioPct : null,
         } satisfies WatchStockOption;
