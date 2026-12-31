@@ -66,13 +66,14 @@ const GRID_DENSITY: Record<
   compact: {
     colWidth: 68,
     headHeightClass: "h-12",
-    stockRowClass: "min-h-[34px]",
+    // 左标签两行文字（leading-5 + leading-4 = 36px）+ 1px 底边线，右侧单元格按同高对齐
+    stockRowClass: "min-h-[37px]",
     showBoardMeta: false,
   },
   weekly: {
     colWidth: 92,
     headHeightClass: "h-12",
-    stockRowClass: "min-h-[40px]",
+    stockRowClass: "min-h-[37px]",
     showBoardMeta: false,
   },
 };
@@ -2348,7 +2349,9 @@ export function EchelonGrid({
                                   startStockDrag(event, group.key, row, group.rows)
                               : undefined
                           }
-                          className={`group/row relative flex ${stockRowHeightClass} cursor-pointer select-none flex-col justify-center border-b border-line/40 py-1 pl-9 pr-6 last:border-b-0 hover:bg-line/40 active:bg-line/50 ${
+                          className={`group/row relative flex ${stockRowHeightClass} cursor-pointer select-none flex-col justify-center border-b border-line/40 ${
+                            viewMode === "standard" ? "py-1" : "py-0"
+                          } pl-9 pr-6 last:border-b-0 hover:bg-line/40 active:bg-line/50 ${
                             isDragging
                               ? "z-30 cursor-grabbing bg-accent/15 ring-2 ring-inset ring-accent/70"
                               : isSelected
@@ -2369,7 +2372,7 @@ export function EchelonGrid({
                               aria-hidden
                             />
                           ) : null}
-                          <div className="flex min-w-0 items-center gap-1 text-[13px] font-medium text-ink">
+                          <div className="flex min-w-0 items-center gap-1 text-[13px] font-medium leading-5 text-ink">
                             <span className="truncate">{row.displayName}</span>
                             {isManual ? (
                               <span className="shrink-0 whitespace-nowrap rounded bg-line/60 px-1 py-0.5 text-[10px] font-normal leading-none text-inkDim">
@@ -2384,7 +2387,7 @@ export function EchelonGrid({
                               </span>
                             ) : null}
                           </div>
-                          <div className="text-[11px] text-inkDim">
+                          <div className="text-[11px] leading-4 text-inkDim">
                             {indexInGroup === 0 ? "龙头" : `第 ${indexInGroup + 1} 梯`} ·{" "}
                             {row.thscode.slice(0, 6)}
                           </div>
