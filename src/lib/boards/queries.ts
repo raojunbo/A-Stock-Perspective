@@ -16,6 +16,7 @@ import {
   type BoardRecord,
   type BoardRegistry,
   type BoardStockRecord,
+  type MarketDailyStat,
   type Recognition,
   type StockDailyPrice,
   type ThemeStageLabel,
@@ -35,6 +36,8 @@ export type GlobalBoardData = {
   registry: BoardRegistry;
   boardStocks: BoardStockRecord[];
   stockPricesByDay: Record<string, Record<string, StockDailyPrice>>;
+  /** 全市场每日情绪统计：trade_date -> 统计 */
+  marketStatsByDay: Record<string, MarketDailyStat>;
   /** 当前登录用户 id；DEV_SKIP_AUTH / 未登录时为 null */
   userId: string | null;
   latestTradeDate: string | null;
@@ -100,6 +103,14 @@ type StockDailyPriceRow = {
   open_times: number | null;
   seal_money: number | null;
   max_seal_money: number | null;
+};
+
+type MarketDailyStatRow = {
+  trade_date: string;
+  limit_up_count: number | null;
+  limit_down_count: number | null;
+  limit_break_count: number | null;
+  continued_count: number | null;
 };
 
 type TrackedBoardRow = {
@@ -323,6 +334,7 @@ const EMPTY_GLOBAL: GlobalBoardData = {
   registry: {},
   boardStocks: [],
   stockPricesByDay: {},
+  marketStatsByDay: {},
   userId: null,
   latestTradeDate: null,
   earliestTradeDate: null,
@@ -415,6 +427,48 @@ function fetchPriceRowsInRange(
   );
 }
 
+function fetchMarketDailyStatRows(
+  supabase: ReadClient,
+  startDate: string,
+  endDate: string
+): Promise<MarketDailyStatRow[]> {
+  return safeQuery<MarketDailyStatRow>(
+    "market_daily_stats",
+    (from, to, withCount) =>
+      supabase
+        .from("market_daily_stats")
+        .select(
+          "trade_date, limit_up_count, limit_down_count, limit_break_count, continued_count",
+          withCount ? { count: "exact" } : undefined
+        )
+        .gte("trade_date", startDate)
+        .lte("trade_date", endDate)
+        .order("trade_date", { ascending: true })
+        .range(from, to)
+        .then((res) => ({
+          data: res.data as MarketDailyStatRow[] | null,
+          error: res.error,
+          count: res.count,
+        }))
+  );
+}
+
+function buildMarketStatsByDay(
+  rows: MarketDailyStatRow[]
+): Record<string, MarketDailyStat> {
+  const result: Record<string, MarketDailyStat> = {};
+  for (const row of rows) {
+    result[row.trade_date] = {
+      tradeDate: row.trade_date,
+      limitUpCount: row.limit_up_count ?? 0,
+      limitDownCount: row.limit_down_count ?? 0,
+      limitBreakCount: row.limit_break_count ?? 0,
+      continuedCount: row.continued_count ?? 0,
+    };
+  }
+  return result;
+}
+
 function rowToBoardRecord(row: BoardRegistryRow): BoardRecord {
   return {
     boardKey: row.board_key,
@@ -460,7 +514,7 @@ export const loadGlobalBoardData = cache(async (): Promise<GlobalBoardData> => {
     fetchEarliestTradeDate(supabase),
   ]);
 
-  const [registryRows, stockRows, priceRows, userId] = await Promise.all([
+  const [registryRows, stockRows, priceRows, marketStatRows, userId] = await Promise.all([
     fetchRegistryRows(supabase),
     fetchAllBoardStocks(supabase),
     latestTradeDate
@@ -470,6 +524,13 @@ export const loadGlobalBoardData = cache(async (): Promise<GlobalBoardData> => {
           latestTradeDate
         )
       : Promise.resolve<StockDailyPriceRow[]>([]),
+    latestTradeDate
+      ? fetchMarketDailyStatRows(
+          supabase,
+          shiftDate(latestTradeDate, -PRICE_WINDOW_DAYS),
+          latestTradeDate
+        )
+      : Promise.resolve<MarketDailyStatRow[]>([]),
     userIdPromise,
   ]);
 
@@ -483,6 +544,7 @@ export const loadGlobalBoardData = cache(async (): Promise<GlobalBoardData> => {
     registry,
     boardStocks: stockRows.map(rowToBoardStock),
     stockPricesByDay: buildPricesByDay(priceRows),
+    marketStatsByDay: buildMarketStatsByDay(marketStatRows),
     userId,
     latestTradeDate,
     earliestTradeDate,
@@ -501,6 +563,7 @@ export async function loadDiscoverMonthData(
     registry: {},
     boardStocks: [],
     stockPricesByDay: {},
+    marketStatsByDay: {},
   };
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return empty;
   const ctx = await getReadContext();
@@ -520,9 +583,10 @@ export async function loadDiscoverMonthData(
     registry[record.boardKey] = record;
   }
 
-  const [stockRows, priceRows] = await Promise.all([
+  const [stockRows, priceRows, marketStatRows] = await Promise.all([
     fetchBoardStocksByKeys(supabase, Object.keys(registry)),
     fetchPriceRowsInRange(supabase, warmupStart, monthEnd),
+    fetchMarketDailyStatRows(supabase, monthStart, monthEnd),
   ]);
 
   return {
@@ -530,6 +594,7 @@ export async function loadDiscoverMonthData(
     registry,
     boardStocks: stockRows.map(rowToBoardStock),
     stockPricesByDay: buildPricesByDay(priceRows),
+    marketStatsByDay: buildMarketStatsByDay(marketStatRows),
   };
 }
 

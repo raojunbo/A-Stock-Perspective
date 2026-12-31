@@ -112,6 +112,8 @@ export function WatchAssistant({
   >([]);
   const [style, setStyle] = useState<WatchStyle>("todo");
   const [search, setSearch] = useState("");
+  /** 左侧板块列表当前选中的板块，右侧展示该板块的股票 */
+  const [activeBoardKey, setActiveBoardKey] = useState<string | null>(null);
   const [selection, setSelection] = useState<WatchSelection>(EMPTY_SELECTION);
   const [selectionHydrated, setSelectionHydrated] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -295,6 +297,14 @@ export function WatchAssistant({
         : [];
     });
   }, [groups, search]);
+
+  const activeGroup = useMemo(() => {
+    if (filteredGroups.length === 0) return null;
+    return (
+      filteredGroups.find((group) => group.boardKey === activeBoardKey) ??
+      filteredGroups[0]
+    );
+  }, [filteredGroups, activeBoardKey]);
 
   const excludedBoards = useMemo(() => new Set(selection.boards), [selection]);
   const excludedStocks = useMemo(() => new Set(selection.stocks), [selection]);
@@ -486,17 +496,10 @@ export function WatchAssistant({
   const confirmDisabled = rows.length === 0 || !pipSupported;
 
   return (
-    <section className="mx-auto flex w-full max-w-3xl flex-col gap-4">
-      <header className="flex flex-col gap-1">
-        <h1 className="text-base font-semibold text-ink">盯盘助手</h1>
-        <p className="text-xs leading-5 text-inkDim">
-          自动盯盘「板块跟踪」里的板块与股票：板块代表一件事、股票代表拆分的任务，小窗用板块名与股票名做任务化混淆；勾选要盯的范围，即可打开伪装成待办便签的画中画小窗。
-        </p>
-      </header>
-
-      <div className="rounded-lg border border-line bg-canvas p-4">
-        <h2 className="text-sm font-medium text-ink">助手风格</h2>
-        <div className="mt-3 grid gap-2 sm:grid-cols-2">
+    <section className="mx-auto flex w-full max-w-4xl flex-col gap-4">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-line bg-canvas px-3 py-2">
+        <h2 className="shrink-0 text-xs font-medium text-ink">助手风格</h2>
+        <div className="flex items-center gap-1.5">
           {WATCH_STYLE_OPTIONS.map((option) => {
             const active = style === option.id;
             const disabled = !option.supported;
@@ -506,40 +509,36 @@ export function WatchAssistant({
                 type="button"
                 disabled={disabled}
                 aria-pressed={active}
+                title={option.description}
                 onClick={() => chooseStyle(option)}
-                className={`flex flex-col items-start gap-1 rounded-md border px-3 py-2.5 text-left transition-colors ${
+                className={`flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs leading-4 transition-colors ${
                   disabled
-                    ? "cursor-not-allowed border-line/60 bg-surface/40 opacity-70"
+                    ? "cursor-not-allowed border-line/60 bg-surface/40 text-inkDim opacity-70"
                     : active
-                      ? "border-accent/40 bg-accent/10"
-                      : "border-line hover:bg-surface"
+                      ? "border-accent/40 bg-accent/10 text-accent"
+                      : "border-line text-ink hover:bg-surface"
                 }`}
               >
-                <span className="flex items-center gap-2">
-                  <span
-                    className={`text-sm font-medium ${
-                      active ? "text-accent" : "text-ink"
-                    }`}
-                  >
-                    {option.label}
+                <span className="font-medium">{option.label}</span>
+                {disabled ? (
+                  <span className="rounded bg-line px-1 py-0.5 text-[10px] leading-none text-inkDim">
+                    暂不支持
                   </span>
-                  {disabled ? (
-                    <span className="rounded bg-line px-1 py-0.5 text-[10px] leading-none text-inkDim">
-                      暂不支持
-                    </span>
-                  ) : active ? (
-                    <span className="rounded bg-accent/15 px-1 py-0.5 text-[10px] leading-none text-accent">
-                      当前使用
-                    </span>
-                  ) : null}
-                </span>
-                <span className="text-[11px] leading-4 text-inkMuted">
-                  {option.description}
-                </span>
+                ) : active ? (
+                  <span className="rounded bg-accent/15 px-1 py-0.5 text-[10px] leading-none text-accent">
+                    当前使用
+                  </span>
+                ) : null}
               </button>
             );
           })}
         </div>
+        <span
+          className="min-w-0 flex-1 truncate text-[11px] text-inkMuted"
+          title={WATCH_STYLE_OPTIONS.find((option) => option.id === style)?.description}
+        >
+          {WATCH_STYLE_OPTIONS.find((option) => option.id === style)?.description}
+        </span>
       </div>
 
       <div className="flex min-h-0 flex-col gap-3 rounded-lg border border-line bg-canvas p-4">
@@ -581,117 +580,151 @@ export function WatchAssistant({
           className="rounded-md border border-line bg-surface px-2 py-1.5 text-xs text-ink outline-none placeholder:text-inkDim focus:border-accent/50"
         />
 
-        <div className="max-h-96 overflow-y-auto rounded-md border border-line">
-          {groups.length === 0 ? (
-            <p className="px-3 py-6 text-center text-xs text-inkDim">
-              暂无正在跟踪的板块，请先到
-              <a
-                href="/workbench/tracked"
-                onClick={(event) => {
-                  event.preventDefault();
-                  switchWorkbenchTab({ tab: "tracked" });
-                }}
-                className="mx-1 text-accent underline-offset-2 hover:underline"
-              >
-                板块跟踪
-              </a>
-              添加
-            </p>
-          ) : filteredGroups.length === 0 ? (
-            <p className="px-3 py-6 text-center text-xs text-inkDim">没有匹配的板块或股票</p>
-          ) : (
-            <ul className="divide-y divide-line/60">
+        {groups.length === 0 ? (
+          <p className="rounded-md border border-line px-3 py-6 text-center text-xs text-inkDim">
+            暂无正在跟踪的板块，请先到
+            <a
+              href="/workbench/tracked"
+              onClick={(event) => {
+                event.preventDefault();
+                switchWorkbenchTab({ tab: "tracked" });
+              }}
+              className="mx-1 text-accent underline-offset-2 hover:underline"
+            >
+              板块跟踪
+            </a>
+            添加
+          </p>
+        ) : filteredGroups.length === 0 ? (
+          <p className="rounded-md border border-line px-3 py-6 text-center text-xs text-inkDim">
+            没有匹配的板块或股票
+          </p>
+        ) : (
+          <div className="grid gap-2 md:grid-cols-[220px_minmax(0,1fr)]">
+            {/* 左侧：板块列表 */}
+            <ul className="max-h-48 divide-y divide-line/60 overflow-y-auto rounded-md border border-line md:h-80 md:max-h-none">
               {filteredGroups.map((group) => {
                 const state = boardState(group);
-                // 搜索时列表只展示匹配股票，「选中辨识度」需按完整板块计算
-                const fullGroup =
-                  groups.find((item) => item.boardKey === group.boardKey) ?? group;
-                const leaders = leadersInGroup(fullGroup);
-                const leadersOnly = isLeadersOnly(fullGroup);
+                const active = activeGroup?.boardKey === group.boardKey;
                 const includedCount = group.stocks.filter(
                   (stock) =>
                     !excludedStocks.has(stockSelectionKey(group.boardKey, stock.thscode))
                 ).length;
-                const brief = group.boardBrief;
                 return (
-                  <li key={group.boardKey} className="px-3 py-2">
-                    <div className="flex items-center gap-2">
-                      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={state.all}
-                          ref={(el) => {
-                            if (el) el.indeterminate = !state.all && !state.none;
-                          }}
-                          onChange={() => toggleBoard(group)}
-                          className="h-3.5 w-3.5 shrink-0 accent-accent"
-                        />
-                        <span className="truncate text-xs font-medium text-ink">{group.boardLabel}</span>
-                        <span className="shrink-0 text-[11px] text-inkDim">
-                          {includedCount}/{group.stocks.length} 只
-                        </span>
-                      </label>
-                      {leaders.length > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => toggleLeadersOnly(fullGroup)}
-                          aria-pressed={leadersOnly}
-                          title={
-                            leadersOnly
-                              ? "再次点击恢复该板块全部股票"
-                              : `只盯该板块标记了辨识度的 ${leaders.length} 只股票`
-                          }
-                          className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-4 transition-colors ${
-                            leadersOnly
-                              ? "border-accent/40 bg-accent/10 text-accent"
-                              : "border-line text-inkMuted hover:text-ink"
-                          }`}
-                        >
-                          选中辨识度（{leaders.length}）
-                        </button>
-                      ) : null}
-                      {brief ? (
-                        <span className="shrink-0 text-[11px] text-inkDim">
-                          涨停 {brief.limitUpCount} · 最高 {brief.maxBoard} 板 · 活口 {brief.aliveCount}
-                        </span>
-                      ) : null}
+                  <li key={group.boardKey}>
+                    <div
+                      onClick={() => setActiveBoardKey(group.boardKey)}
+                      className={`flex cursor-pointer items-center gap-2 px-2 py-1.5 transition-colors ${
+                        active ? "bg-accent/10" : "hover:bg-surface"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={state.all}
+                        ref={(el) => {
+                          if (el) el.indeterminate = !state.all && !state.none;
+                        }}
+                        onClick={(event) => event.stopPropagation()}
+                        onChange={() => toggleBoard(group)}
+                        className="h-3.5 w-3.5 shrink-0 accent-accent"
+                      />
+                      <span
+                        className={`min-w-0 flex-1 truncate text-xs font-medium ${
+                          active ? "text-accent" : "text-ink"
+                        }`}
+                      >
+                        {group.boardLabel}
+                      </span>
+                      <span className="shrink-0 text-[11px] text-inkDim">
+                        {includedCount}/{group.stocks.length}
+                      </span>
                     </div>
-                    {group.stocks.length === 0 ? (
-                      <p className="py-1 pl-6 text-[11px] text-inkDim">该板块暂无生效股票</p>
-                    ) : (
-                      <ul className="ml-1.5 mt-1 border-l border-line/60 pl-3">
-                        {group.stocks.map((stock) => {
-                          const key = stockSelectionKey(group.boardKey, stock.thscode);
-                          return (
-                            <li key={key}>
-                              <label className="flex cursor-pointer items-center gap-2 py-0.5 text-xs text-ink">
-                                <input
-                                  type="checkbox"
-                                  checked={!excludedStocks.has(key)}
-                                  onChange={() => toggleStock(group.boardKey, stock.thscode)}
-                                  className="h-3.5 w-3.5 shrink-0 accent-accent"
-                                />
-                                <span className="truncate">{stock.stockName}</span>
-                                <span className="shrink-0 text-[11px] text-inkDim">{stock.ticker}</span>
-                                {stock.recognition ? (
-                                  <span
-                                    className={`shrink-0 rounded px-1 text-[10px] leading-4 ${RECOGNITION_TAG_CLASS[stock.recognition]}`}
-                                  >
-                                    {stock.recognition}
-                                  </span>
-                                ) : null}
-                              </label>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
                   </li>
                 );
               })}
             </ul>
-          )}
-        </div>
+
+            {/* 右侧：当前板块的股票 */}
+            {activeGroup ? (() => {
+              // 搜索时列表只展示匹配股票，「选中辨识度」需按完整板块计算
+              const fullGroup =
+                groups.find((item) => item.boardKey === activeGroup.boardKey) ??
+                activeGroup;
+              const leaders = leadersInGroup(fullGroup);
+              const leadersOnly = isLeadersOnly(fullGroup);
+              const brief = activeGroup.boardBrief;
+              return (
+                <div className="flex max-h-80 flex-col overflow-hidden rounded-md border border-line md:h-80 md:max-h-none">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line/60 px-2 py-1.5">
+                    <span className="truncate text-xs font-medium text-ink">
+                      {activeGroup.boardLabel}
+                    </span>
+                    {brief ? (
+                      <span className="shrink-0 text-[11px] text-inkDim">
+                        涨停 {brief.limitUpCount} · 最高 {brief.maxBoard} 板 · 活口 {brief.aliveCount}
+                      </span>
+                    ) : null}
+                    {leaders.length > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => toggleLeadersOnly(fullGroup)}
+                        aria-pressed={leadersOnly}
+                        title={
+                          leadersOnly
+                            ? "再次点击恢复该板块全部股票"
+                            : `只盯该板块标记了辨识度的 ${leaders.length} 只股票`
+                        }
+                        className={`ml-auto shrink-0 rounded border px-1.5 py-0.5 text-[10px] leading-4 transition-colors ${
+                          leadersOnly
+                            ? "border-accent/40 bg-accent/10 text-accent"
+                            : "border-line text-inkMuted hover:text-ink"
+                        }`}
+                      >
+                        选中辨识度（{leaders.length}）
+                      </button>
+                    ) : null}
+                  </div>
+                  {activeGroup.stocks.length === 0 ? (
+                    <p className="px-3 py-4 text-center text-[11px] text-inkDim">
+                      该板块暂无生效股票
+                    </p>
+                  ) : (
+                    <ul className="min-h-0 flex-1 divide-y divide-line/60 overflow-y-auto">
+                      {activeGroup.stocks.map((stock) => {
+                        const key = stockSelectionKey(activeGroup.boardKey, stock.thscode);
+                        return (
+                          <li key={key}>
+                            <label className="flex cursor-pointer items-center gap-2 px-2 py-1 text-xs text-ink hover:bg-surface">
+                              <input
+                                type="checkbox"
+                                checked={!excludedStocks.has(key)}
+                                onChange={() =>
+                                  toggleStock(activeGroup.boardKey, stock.thscode)
+                                }
+                                className="h-3.5 w-3.5 shrink-0 accent-accent"
+                              />
+                              <span className="truncate">{stock.stockName}</span>
+                              <span className="shrink-0 text-[11px] text-inkDim">
+                                {stock.ticker}
+                              </span>
+                              {stock.recognition ? (
+                                <span
+                                  className={`shrink-0 rounded px-1 text-[10px] leading-4 ${RECOGNITION_TAG_CLASS[stock.recognition]}`}
+                                >
+                                  {stock.recognition}
+                                </span>
+                              ) : null}
+                            </label>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              );
+            })() : null}
+          </div>
+        )}
 
         {!pipSupported ? (
           <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-600">

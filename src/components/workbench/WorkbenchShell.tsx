@@ -107,16 +107,13 @@ export function WorkbenchShell({
             </div>
           </Link>
         </div>
+
+        <p className="hidden border-t border-line px-3 py-2.5 text-[10px] leading-4 text-inkDim lg:block">
+          数据来源：同花顺扶摇 · 非投资建议
+        </p>
       </aside>
 
       <div className="min-w-0 flex-1 lg:pl-40">
-        <header
-          data-workbench-header
-          className="flex flex-col gap-2 border-b border-line/80 px-4 py-3 sm:h-16 sm:flex-row sm:items-center sm:justify-between sm:py-0 md:px-6"
-        >
-          <p className="text-sm font-medium text-ink">板块周期与短线情绪</p>
-          <span className="text-[11px] text-inkDim">数据来源：同花顺扶摇 · 非投资建议</span>
-        </header>
         <main className="min-w-0 px-4 py-5 md:px-6">{children}</main>
       </div>
     </div>

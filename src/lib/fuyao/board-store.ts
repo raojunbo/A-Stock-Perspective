@@ -4,6 +4,7 @@ import type {
   BoardRecord,
   BoardRegistry,
   BoardStockRecord,
+  MarketDailyStat,
   StockDailyPrice,
   TradingDay,
 } from "@/lib/types";
@@ -263,6 +264,54 @@ export async function writeStockDailyPrices(prices: StockDailyPrice[]): Promise<
   } catch (error) {
     console.warn(
       "[board-store] 写入 stock_daily_prices 失败：",
+      error instanceof Error ? error.message : error
+    );
+  }
+}
+
+/** 已写入全市场情绪统计的交易日 */
+export async function readMarketDailyStatDates(): Promise<Set<string>> {
+  const client = createAdminClient();
+  if (!client) return new Set();
+  try {
+    const { data, error } = await client
+      .from("market_daily_stats")
+      .select("trade_date");
+    if (error) throw error;
+    return new Set(
+      ((data ?? []) as { trade_date: string }[]).map((row) => row.trade_date)
+    );
+  } catch (error) {
+    console.warn(
+      "[board-store] 读取 market_daily_stats 失败：",
+      error instanceof Error ? error.message : error
+    );
+    return new Set();
+  }
+}
+
+export async function writeMarketDailyStats(rows: MarketDailyStat[]): Promise<void> {
+  const client = createAdminClient();
+  if (!client || rows.length === 0) return;
+  const now = new Date().toISOString();
+  try {
+    for (let i = 0; i < rows.length; i += 500) {
+      const chunk = rows.slice(i, i + 500).map((row) => ({
+        trade_date: row.tradeDate,
+        limit_up_count: row.limitUpCount,
+        limit_down_count: row.limitDownCount,
+        limit_break_count: row.limitBreakCount,
+        continued_count: row.continuedCount,
+        updated_at: now,
+      }));
+      const { error } = await client
+        .from("market_daily_stats")
+        .upsert(chunk, { onConflict: "trade_date" });
+      if (error) throw error;
+    }
+  } catch (error) {
+    console.warn(
+      "[board-store] 写入 market_daily_stats 失败：",
       error instanceof Error ? error.message : error
     );
   }

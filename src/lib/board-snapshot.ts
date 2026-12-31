@@ -223,9 +223,14 @@ export function buildSnapshotFromBoardData(input: BoardSnapshotInput): MarketSna
   }
 
   // 4 板块汇总与排序（与盘后作业同口径：按活跃度分档，规则见 sortBoardMetaEntries）
+  const windowPrev =
+    windowDates.length > 1 ? windowDates[windowDates.length - 2] : "";
   const metaEntries: BoardMetaSummary[] = records.map((record) => {
     const stats = statsByBoard.get(record.boardKey) ?? [];
     const latest = stats.find((stat) => stat.date === windowEnd);
+    const prev = windowPrev
+      ? stats.find((stat) => stat.date === windowPrev)
+      : undefined;
     const peakCount = stats.reduce((max, stat) => Math.max(max, stat.limitUpCount), 0);
     return {
       boardKey: record.boardKey,
@@ -239,6 +244,8 @@ export function buildSnapshotFromBoardData(input: BoardSnapshotInput): MarketSna
       latestAliveCount: latest?.aliveCount ?? 0,
       latestSealRate: latest?.sealRate ?? 1,
       peakCount,
+      prevCount: prev?.limitUpCount ?? 0,
+      prevMaxBoard: prev?.maxBoard ?? 0,
     };
   });
   sortBoardMetaEntries(metaEntries, { days: windowDates, statsByBoard, registry });

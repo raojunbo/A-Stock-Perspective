@@ -1,4 +1,9 @@
-import type { BoardRegistry, BoardStockRecord, StockDailyPrice } from "@/lib/types";
+import type {
+  BoardRegistry,
+  BoardStockRecord,
+  MarketDailyStat,
+  StockDailyPrice,
+} from "@/lib/types";
 
 /** 板块发现：按成组月份取回的数据包 */
 export type DiscoverMonthData = {
@@ -6,6 +11,7 @@ export type DiscoverMonthData = {
   registry: BoardRegistry;
   boardStocks: BoardStockRecord[];
   stockPricesByDay: Record<string, Record<string, StockDailyPrice>>;
+  marketStatsByDay: Record<string, MarketDailyStat>;
 };
 
 const SH_OFFSET_MS = 8 * 3600_000;
@@ -51,6 +57,7 @@ export function sliceDiscoverMonthData(input: {
   registry: BoardRegistry;
   boardStocks: BoardStockRecord[];
   stockPricesByDay: Record<string, Record<string, StockDailyPrice>>;
+  marketStatsByDay?: Record<string, MarketDailyStat>;
 }): DiscoverMonthData {
   const registry: BoardRegistry = {};
   for (const [key, record] of Object.entries(input.registry)) {
@@ -59,10 +66,15 @@ export function sliceDiscoverMonthData(input: {
   const boardStocks = input.boardStocks.filter(
     (stock) => stock.boardKey in registry
   );
+  const marketStatsByDay: Record<string, MarketDailyStat> = {};
+  for (const [date, stat] of Object.entries(input.marketStatsByDay ?? {})) {
+    if (date.startsWith(`${input.month}-`)) marketStatsByDay[date] = stat;
+  }
   return {
     month: input.month,
     registry,
     boardStocks,
     stockPricesByDay: input.stockPricesByDay,
+    marketStatsByDay,
   };
 }

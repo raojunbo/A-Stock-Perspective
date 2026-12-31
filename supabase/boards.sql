@@ -962,3 +962,26 @@ create policy "user_daily_notes_delete_own" on public.user_daily_notes
 
 grant select, insert, update, delete on public.user_daily_notes to authenticated;
 grant all on public.user_daily_notes to service_role;
+
+-- ----------------------------------------------------------------------------
+-- 全市场每日情绪统计：由盘后任务从涨停池 / 跌停池 / 炸板池汇总写入
+-- 涨停家数 = 涨停池条数；连板家数 = 涨停池中 continue_day_cnt >= 2 的条数
+-- ----------------------------------------------------------------------------
+
+create table if not exists public.market_daily_stats (
+  trade_date text primary key,
+  date_ms bigint,
+  limit_up_count integer not null default 0,
+  limit_down_count integer not null default 0,
+  limit_break_count integer not null default 0,
+  continued_count integer not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.market_daily_stats enable row level security;
+drop policy if exists "market_daily_stats_select_authenticated" on public.market_daily_stats;
+create policy "market_daily_stats_select_authenticated" on public.market_daily_stats
+  for select to authenticated using (true);
+grant select on public.market_daily_stats to authenticated;
+grant all on public.market_daily_stats to service_role;

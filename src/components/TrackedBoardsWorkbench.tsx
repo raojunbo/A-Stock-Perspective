@@ -35,6 +35,13 @@ import {
   type TimeRangePresetId,
 } from "@/lib/date-range";
 import {
+  DEFAULT_GRID_VIEW_MODE,
+  loadGridViewMode,
+  setGridViewMode,
+  subscribeGridViewMode,
+  type GridViewMode,
+} from "@/lib/grid-view";
+import {
   findThemeLifecycleOnDate,
   type ThemeLifecycle,
 } from "@/lib/theme-lifecycle";
@@ -159,6 +166,7 @@ export function TrackedBoardsWorkbench({
   const [stocks, setStocks] = useState<TrackedBoardStock[]>(initialStocks);
   const [localHydrated, setLocalHydrated] = useState(false);
   const [rangeId, setRangeId] = useState<TimeRangePresetId>(DEFAULT_TIME_RANGE_ID);
+  const [viewMode, setViewMode] = useState<GridViewMode>(DEFAULT_GRID_VIEW_MODE);
   const [filter, setFilter] = useState<FilterMode>("all");
   const [showPower, setShowPower] = useState(false);
   const [manageBoardId, setManageBoardId] = useState<string | null>(null);
@@ -244,6 +252,12 @@ export function TrackedBoardsWorkbench({
       // 隐私模式等无法写入时忽略
     }
   }, [merges, customBoards, customBoardStocks, mergeHydrated]);
+
+  // 网格视图模式：读取本地偏好并订阅变化，与板块发现页同步
+  useEffect(() => {
+    setViewMode(loadGridViewMode());
+    return subscribeGridViewMode(setViewMode);
+  }, []);
 
   useEffect(() => {
     if (canPersist || localHydrated) return;
@@ -355,16 +369,20 @@ export function TrackedBoardsWorkbench({
     return targets;
   }, [stocks, merged.aliasByBoardKey, customBoards]);
 
+  // 全景（按周聚合）模式展示全部已加载日期与全部跟踪板块，不受「显示最近 N」限制
+  const effectiveRangeId: TimeRangePresetId =
+    viewMode === "weekly" ? "all" : rangeId;
+
   // 「显示最近 N」按成组日筛选板块：取最近 N 个交易日窗口的起始日，成组日早于它的板块不展示
   const rangeStartDate = useMemo(() => {
-    const preset = TIME_RANGE_PRESETS.find((item) => item.id === rangeId);
+    const preset = TIME_RANGE_PRESETS.find((item) => item.id === effectiveRangeId);
     if (!preset?.tradingDayCount) return null;
     const dates = Object.keys(stockPricesByDay)
       .filter((date) => Object.keys(stockPricesByDay[date] ?? {}).length > 0)
       .sort();
     if (dates.length <= preset.tradingDayCount) return null;
     return dates[dates.length - preset.tradingDayCount];
-  }, [stockPricesByDay, rangeId]);
+  }, [stockPricesByDay, effectiveRangeId]);
 
   const rangeRegistry = useMemo(() => {
     if (!rangeStartDate) return viewRegistry;
@@ -390,13 +408,16 @@ export function TrackedBoardsWorkbench({
         registry: rangeRegistry,
         boardStocks: rangeStocks,
         stockPricesByDay,
+        // 全景模式取消 66 个交易日截断，用全部已加载行情构建快照（不新增服务端查询）
+        windowSize:
+          viewMode === "weekly" ? Number.MAX_SAFE_INTEGER : undefined,
       }),
-    [rangeRegistry, rangeStocks, stockPricesByDay]
+    [rangeRegistry, rangeStocks, stockPricesByDay, viewMode]
   );
 
   const visibleDays = useMemo(
-    () => filterTradingDays(snapshot.days, rangeId),
-    [snapshot.days, rangeId]
+    () => filterTradingDays(snapshot.days, effectiveRangeId),
+    [snapshot.days, effectiveRangeId]
   );
 
   const lifecycles = useMemo<ThemeLifecycle[]>(
@@ -1208,8 +1229,14 @@ export function TrackedBoardsWorkbench({
               onChange={(event) =>
                 setRangeId(event.target.value as TimeRangePresetId)
               }
+              disabled={viewMode === "weekly"}
+              title={
+                viewMode === "weekly"
+                  ? "全景模式展示全部可用日期"
+                  : undefined
+              }
               aria-label="显示最近跟踪的板块时间范围"
-              className="rounded-md border border-line bg-surface px-1.5 py-0.5 text-xs leading-4 text-ink outline-none focus:border-accent/60"
+              className="rounded-md border border-line bg-surface px-1.5 py-0.5 text-xs leading-4 text-ink outline-none focus:border-accent/60 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {RANGE_OPTIONS.map((option) => (
                 <option key={option.id} value={option.id} title={option.title}>
@@ -1334,6 +1361,8 @@ export function TrackedBoardsWorkbench({
           onTogglePinBoard={(boardKey, pinned) =>
             void togglePinBoard(boardKey, pinned)
           }
+          viewMode={viewMode}
+          onViewModeChange={setGridViewMode}
         />
       )}
 

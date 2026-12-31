@@ -4,6 +4,7 @@ import { maxPresetTradingDayCount } from "@/lib/date-range";
 import type {
   LimitDownPoolItem,
   LimitUpPoolItem,
+  MarketDailyStat,
   MarketSnapshot,
   NarrativeTokenStat,
   TradingDay,
@@ -12,9 +13,11 @@ import { fuyaoGet } from "./client";
 import { buildConceptFusion, type FusionPools } from "./concept-fusion";
 import {
   readBoardRegistry,
+  readMarketDailyStatDates,
   readStockPrices,
   writeBoardRegistry,
   writeBoardStocks,
+  writeMarketDailyStats,
   writeStockDailyPrices,
 } from "./board-store";
 import {
@@ -334,8 +337,67 @@ async function buildIncrementalSnapshot(): Promise<MarketSnapshot> {
   return fuseAndSync(days, poolsByDay);
 }
 
+/** 单次盘后任务最多回补的全市场情绪统计交易日数（首次运行后分几次补齐） */
+const SYNC_MARKET_STATS_BATCH = 20;
+
+type ApiPoolItem = {
+  thscode?: string | null;
+  continue_day_cnt?: number;
+};
+
+/**
+ * 全市场情绪统计：对缺少记录的交易日抓涨停池 / 跌停池 / 炸板池，
+ * 汇总家数写入 market_daily_stats（涨停池为空视为无交易数据，跳过）。
+ */
+async function syncMarketDailyStats(): Promise<void> {
+  try {
+    const calendar = await fetchRecentTradingDays(maxPresetTradingDayCount());
+    if (calendar.length === 0) return;
+    const existing = await readMarketDailyStatDates();
+    const missing = calendar
+      .filter((day) => !existing.has(day.date))
+      .slice(-SYNC_MARKET_STATS_BATCH);
+    if (missing.length === 0) return;
+
+    const rows: MarketDailyStat[] = [];
+    for (const day of missing) {
+      const [limitUp, limitDown, limitBreak] = await Promise.all([
+        fetchPaged<ApiLimitUpItem>(
+          "/api/a-share/special-data/limit-up-pool",
+          day.dateMs
+        ),
+        fetchPaged<ApiPoolItem>(
+          "/api/a-share/special-data/limit-down-pool",
+          day.dateMs
+        ),
+        fetchPaged<ApiPoolItem>(
+          "/api/a-share/special-data/limit-break-pool",
+          day.dateMs
+        ),
+      ]);
+      if (limitUp.length === 0) continue;
+      rows.push({
+        tradeDate: day.date,
+        limitUpCount: limitUp.length,
+        limitDownCount: limitDown.length,
+        limitBreakCount: limitBreak.length,
+        continuedCount: limitUp.filter((item) => num(item.continue_day_cnt) >= 2)
+          .length,
+      });
+    }
+    await writeMarketDailyStats(rows);
+  } catch (error) {
+    console.warn(
+      "[market-data] 同步全市场情绪统计失败：",
+      error instanceof Error ? error.message : error
+    );
+  }
+}
+
 /** 定时任务入口：增量抓取最近收盘日涨停池与缺失行情，重算融合并落库（/api/cron/daily 调用） */
 export async function refreshLiveSnapshot(): Promise<MarketSnapshot> {
-  return buildIncrementalSnapshot();
+  const snapshot = await buildIncrementalSnapshot();
+  await syncMarketDailyStats();
+  return snapshot;
 }
 

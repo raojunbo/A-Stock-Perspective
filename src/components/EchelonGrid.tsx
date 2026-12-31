@@ -29,13 +29,53 @@ import { buildPowerChart } from "@/lib/power-chart";
 import type { ThemeLifecycle } from "@/lib/theme-lifecycle";
 import { PowerChart } from "@/components/PowerChart";
 import { StockChart } from "@/components/StockChart";
-import { buildStockChartBars } from "@/lib/stock-chart";
+import { buildStockChartBars, formatVolume } from "@/lib/stock-chart";
 import { boardRowId, formatBoardLabel } from "@/lib/board-label";
+import {
+  GRID_VIEW_MODE_OPTIONS,
+  buildDayColumns,
+  collectWeekStages,
+  compactCellText,
+  summarizeWeekCells,
+  weeklyCellTooltip,
+  type GridViewMode,
+} from "@/lib/grid-view";
 import type { StockDailyPrice } from "@/lib/types";
 import { createClient } from "@/lib/supabase/client";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 
-const COL_WIDTH = 126;
+/** 各视图模式的列宽、行高与信息密度令牌（左右两栏必须共用，保证行高对齐） */
+const GRID_DENSITY: Record<
+  GridViewMode,
+  {
+    colWidth: number;
+    /** 左侧板块头与右侧周期阶段格共用的高度类 */
+    headHeightClass: string;
+    /** 紧凑/全景模式下的股票行高度类 */
+    stockRowClass: string;
+    /** 是否展示板块名下方的来源/统计小字 */
+    showBoardMeta: boolean;
+  }
+> = {
+  standard: {
+    colWidth: 126,
+    headHeightClass: "h-16",
+    stockRowClass: "min-h-[60px]",
+    showBoardMeta: true,
+  },
+  compact: {
+    colWidth: 68,
+    headHeightClass: "h-12",
+    stockRowClass: "min-h-[34px]",
+    showBoardMeta: false,
+  },
+  weekly: {
+    colWidth: 92,
+    headHeightClass: "h-12",
+    stockRowClass: "min-h-[40px]",
+    showBoardMeta: false,
+  },
+};
 /** 左栏默认宽度；可拖动右边缘调整，范围见下 */
 const LABEL_WIDTH_DEFAULT = 182;
 const LABEL_WIDTH_MIN = 172;
@@ -207,28 +247,111 @@ function normalizeStage(value: unknown): ThemeStageLabel | undefined {
     : undefined;
 }
 
-function formatDateHeader(iso: string): { dateLabel: string; weekday: string } {
-  const [y, m, d] = iso.split("-").map(Number);
-  const date = new Date(y, m - 1, d);
-  const weekdays = ["日", "一", "二", "三", "四", "五", "六"];
-  return {
-    dateLabel: `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`,
-    weekday: weekdays[date.getDay()],
-  };
+/** 较前一交易日增减：带符号数字 */
+function signedDelta(value: number): string {
+  return value > 0 ? `+${value}` : `${value}`;
+}
+
+/** 最高板升降箭头：↑1 / ↓2 / = */
+function maxBoardDeltaArrow(delta: number): string {
+  if (delta > 0) return `↑${delta}`;
+  if (delta < 0) return `↓${Math.abs(delta)}`;
+  return "=";
+}
+
+/** 环比配色：增加红、减少绿、持平灰 */
+function deltaColorClass(delta: number): string {
+  if (delta > 0) return "text-red-600 dark:text-red-400";
+  if (delta < 0) return "text-emerald-600 dark:text-emerald-400";
+  return "text-inkDim";
+}
+
+/** 涨停单元格封板细节：短文案（单元格第三行）+ 完整文案（悬浮提示） */
+function buildSealDetail(
+  cell: CellDisplay
+): { short: string; full: string } | null {
+  if (!cell.isLimitUp) return null;
+  const hasTime = Boolean(cell.limitUpTime);
+  const hasSeal = typeof cell.sealMoney === "number" && cell.sealMoney > 0;
+  const hasMaxSeal =
+    typeof cell.maxSealMoney === "number" && cell.maxSealMoney > 0;
+  const hasOpen = typeof cell.openTimes === "number";
+  if (!hasTime && !hasSeal && !hasMaxSeal && !hasOpen) return null;
+
+  const shortParts: string[] = [];
+  const fullParts: string[] = [];
+  if (hasTime) {
+    shortParts.push(cell.limitUpTime!);
+    fullParts.push(`封板 ${cell.limitUpTime}`);
+  }
+  if (hasSeal) {
+    const text = formatVolume(cell.sealMoney);
+    shortParts.push(text);
+    fullParts.push(`封单 ${text}`);
+  }
+  if (hasSeal && hasMaxSeal) {
+    const max = cell.maxSealMoney!;
+    const seal = cell.sealMoney!;
+    if (max > seal) {
+      const pct = Math.round(((max - seal) / max) * 100);
+      shortParts.push(`回落${pct}%`);
+      fullParts.push(`较最高封单回落 ${pct}%`);
+    } else {
+      shortParts.push("未回落");
+      fullParts.push("封单未回落");
+    }
+  }
+  if (hasOpen) {
+    const times = cell.openTimes!;
+    if (times > 0) {
+      shortParts.push(`炸${times}`);
+      fullParts.push(`炸板 ${times} 次`);
+    } else {
+      shortParts.push("未炸");
+      fullParts.push("未炸板");
+    }
+  }
+  return { short: shortParts.join(" · "), full: fullParts.join(" · ") };
 }
 
 function CellContent({
   cell,
   colors,
+  variant = "standard",
+  rowHeightClass,
+  showSealDetail = false,
 }: {
   cell: CellDisplay;
   colors: CellColorClass | null;
+  variant?: "standard" | "compact";
+  rowHeightClass: string;
+  showSealDetail?: boolean;
 }) {
   const styleTitle = cell.limitUpBoardStyle
     ? LIMIT_UP_STYLE_DESCRIPTIONS[cell.limitUpBoardStyle]
     : undefined;
+  const sealDetail = showSealDetail ? buildSealDetail(cell) : null;
+  if (variant === "compact") {
+    const fullTitle = [cell.name, cell.subline, sealDetail?.full]
+      .filter(Boolean)
+      .join(" · ");
+    return (
+      <div
+        title={fullTitle || undefined}
+        className={`flex ${rowHeightClass} items-center justify-center border-b border-line/40 px-1`}
+      >
+        <span
+          className={`truncate text-[13px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
+        >
+          {compactCellText(cell)}
+        </span>
+      </div>
+    );
+  }
   return (
-    <div className="flex min-h-[48px] flex-col justify-center gap-0.5 border-b border-line/40 px-2 py-1">
+    <div
+      className={`flex ${rowHeightClass} flex-col justify-center gap-0.5 border-b border-line/40 px-2 py-1`}
+    >
       <div
         className={`flex min-w-0 items-center gap-1 text-[15px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
       >
@@ -245,20 +368,38 @@ function CellContent({
           {cell.subline}
         </div>
       ) : null}
+      {sealDetail ? (
+        <div
+          className={`truncate text-[10px] leading-tight opacity-80 ${
+            colors?.subFg ?? "text-amber-800 dark:text-amber-200"
+          }`}
+          title={sealDetail.full}
+        >
+          {sealDetail.short}
+        </div>
+      ) : null}
     </div>
   );
 }
 
 function DataRow({
   row,
-  days,
+  columns,
+  colWidth,
+  viewMode,
+  rowHeightClass,
   selected,
+  showSealDetail = false,
   onSelect,
   onContextMenu,
 }: {
   row: GridRow;
-  days: EchelonGridData["days"];
+  columns: ReturnType<typeof buildDayColumns>;
+  colWidth: number;
+  viewMode: GridViewMode;
+  rowHeightClass: string;
   selected?: boolean;
+  showSealDetail?: boolean;
   onSelect?: (row: GridRow) => void;
   onContextMenu?: (
     row: GridRow,
@@ -281,21 +422,65 @@ function DataRow({
         });
       }}
     >
-      {days.map((day) => {
-        const cell = row.cells[day.date];
+      {columns.map((column) => {
+        if (viewMode === "weekly") {
+          const summary = summarizeWeekCells(column.dates, row.cells);
+          const colors = summary ? cellColorClass(summary.strongest) : null;
+          return (
+            <div
+              key={column.key}
+              className={`shrink-0 border-r border-line/40 ${
+                colors ? colors.bg : ""
+              } ${colors?.ring ?? ""}`}
+              style={{ width: colWidth, flex: "0 0 auto" }}
+            >
+              {summary ? (
+                <div
+                  title={weeklyCellTooltip(summary.weekCells)}
+                  className={`flex ${rowHeightClass} flex-col items-center justify-center gap-0.5 border-b border-line/40 px-1`}
+                >
+                  <span
+                    className={`max-w-full truncate text-[13px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
+                  >
+                    {compactCellText(summary.strongest)}
+                  </span>
+                  {summary.limitUpCount >= 2 ? (
+                    <span
+                      className={`text-[10px] leading-none ${
+                        colors?.subFg ?? "text-inkMuted"
+                      }`}
+                    >
+                      涨停×{summary.limitUpCount}
+                    </span>
+                  ) : null}
+                </div>
+              ) : (
+                <div className={`${rowHeightClass} border-b border-line/40`} />
+              )}
+            </div>
+          );
+        }
+        const date = column.dates[0];
+        const cell = row.cells[date];
         const colors = cell ? cellColorClass(cell) : null;
         return (
           <div
-            key={day.date}
+            key={column.key}
             className={`shrink-0 border-r border-line/40 ${
               colors ? colors.bg : ""
             } ${colors?.ring ?? ""}`}
-            style={{ width: COL_WIDTH, flex: "0 0 auto" }}
+            style={{ width: colWidth, flex: "0 0 auto" }}
           >
             {cell ? (
-              <CellContent cell={cell} colors={colors} />
+              <CellContent
+                cell={cell}
+                colors={colors}
+                variant={viewMode === "compact" ? "compact" : "standard"}
+                rowHeightClass={rowHeightClass}
+                showSealDetail={showSealDetail}
+              />
             ) : (
-              <div className="min-h-[48px] border-b border-line/40" />
+              <div className={`${rowHeightClass} border-b border-line/40`} />
             )}
           </div>
         );
@@ -359,6 +544,10 @@ type Props = {
   manualStockKeys?: string[];
   /** 进入页面时聚焦的板块 key（从板块发现跳转） */
   focusBoardKey?: string;
+  /** 网格视图模式：标准 / 紧凑 / 全景（按周聚合） */
+  viewMode: GridViewMode;
+  /** 切换网格视图模式 */
+  onViewModeChange: (mode: GridViewMode) => void;
 };
 
 export function EchelonGrid({
@@ -390,10 +579,24 @@ export function EchelonGrid({
   trackedBoardInfo,
   manualStockKeys,
   focusBoardKey,
+  viewMode,
+  onViewModeChange,
 }: Props) {
   const { days, rows } = data;
   const isDiscover = mode === "discover";
   const personalOn = personalEnabled && !isDiscover;
+  const density = GRID_DENSITY[viewMode];
+  const colWidth = density.colWidth;
+  const stockRowHeightClass =
+    viewMode === "standard"
+      ? isDiscover
+        ? "min-h-[48px]"
+        : "min-h-[60px]"
+      : density.stockRowClass;
+  const columns = useMemo(
+    () => buildDayColumns(days, viewMode),
+    [days, viewMode]
+  );
   const trackedSourceSet = useMemo(
     () => new Set(trackedSourceBoardKeys ?? []),
     [trackedSourceBoardKeys]
@@ -804,6 +1007,11 @@ export function EchelonGrid({
       key;
     return [...groups].sort((a, b) => {
       if (isDiscover) {
+        const rankA = boardMeta?.[a.key]?.rank;
+        const rankB = boardMeta?.[b.key]?.rank;
+        if (rankA !== undefined && rankB !== undefined && rankA !== rankB) {
+          return rankA - rankB;
+        }
         const groupedA = startOf(a.key);
         const groupedB = startOf(b.key);
         if (groupedA !== groupedB) return groupedB.localeCompare(groupedA);
@@ -1362,7 +1570,7 @@ export function EchelonGrid({
     [isDiscover, personalOn, isVirtualGroup]
   );
 
-  const dataWidth = days.length * COL_WIDTH;
+  const dataWidth = columns.length * colWidth;
 
   const [labelWidth, setLabelWidth] = useState(LABEL_WIDTH_DEFAULT);
   const labelWidthRef = useRef(LABEL_WIDTH_DEFAULT);
@@ -1618,7 +1826,9 @@ export function EchelonGrid({
 
     const scrollToEnd = () => {
       syncGutter();
-      main.scrollLeft = main.scrollWidth;
+      // 全景模式从最早一列开始展示，便于从周期起点看全貌；其余模式保持停在最新日期
+      pinnedToEnd.current = viewMode !== "weekly";
+      main.scrollLeft = viewMode === "weekly" ? 0 : main.scrollWidth;
     };
 
     const first = requestAnimationFrame(() => {
@@ -1641,7 +1851,17 @@ export function EchelonGrid({
       cancelAnimationFrame(second);
       observer.disconnect();
     };
-  }, [dataWidth]);
+  }, [dataWidth, viewMode]);
+
+  const jumpToStart = useCallback(() => {
+    const main = mainScrollRef.current;
+    if (main) main.scrollLeft = 0;
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    const main = mainScrollRef.current;
+    if (main) main.scrollLeft = main.scrollWidth;
+  }, []);
 
   return (
     <div
@@ -1650,7 +1870,58 @@ export function EchelonGrid({
       }`}
     >
       <div className="flex min-w-0 flex-col">
-      {/* 夺权图：显示时撑开高度，整个表格随之下移 */}
+      {/* 视图切换条：标准逐日详版 / 紧凑窄列 / 全景按周聚合 + 最早最新跳转 */}
+      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-2 py-1.5">
+        <div className="flex items-center gap-1.5">
+          <span className="text-[11px] text-inkDim">视图</span>
+          <div className="flex items-center gap-0.5 rounded-md border border-line p-0.5">
+            {GRID_VIEW_MODE_OPTIONS.map((option) => {
+              const active = viewMode === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => onViewModeChange(option.id)}
+                  aria-pressed={active}
+                  title={option.title}
+                  className={`rounded px-2 py-0.5 text-[11px] leading-4 transition-colors ${
+                    active
+                      ? "bg-accent/10 font-medium text-accent"
+                      : "text-inkMuted hover:bg-surface hover:text-ink"
+                  }`}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        {viewMode === "weekly" ? (
+          <span className="hidden text-[11px] text-inkDim md:inline">
+            全景按周聚合，一屏回看完整周期
+          </span>
+        ) : null}
+        <div className="ml-auto flex items-center gap-1">
+          <button
+            type="button"
+            onClick={jumpToStart}
+            title="跳到最早日期"
+            className="rounded border border-line px-1.5 py-0.5 text-[11px] leading-4 text-inkMuted transition-colors hover:bg-surface hover:text-ink"
+          >
+            最早
+          </button>
+          <button
+            type="button"
+            onClick={jumpToLatest}
+            title="跳到最新日期"
+            className="rounded border border-line px-1.5 py-0.5 text-[11px] leading-4 text-inkMuted transition-colors hover:bg-surface hover:text-ink"
+          >
+            最新
+          </button>
+        </div>
+      </div>
+
+      {/* 夺权图：显示时撑起高度，整个表格随之下移 */}
       <div
         className={`grid shrink-0 transition-[grid-template-rows,opacity] duration-300 ease-out ${
           showPower ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
@@ -1707,19 +1978,28 @@ export function EchelonGrid({
             className="flex bg-surface/95"
             style={{ width: dataWidth, minWidth: dataWidth }}
           >
-            {days.map((day) => {
-              const { dateLabel, weekday } = formatDateHeader(day.date);
-              return (
+            {columns.map((column) => (
+              <div
+                key={column.key}
+                className="shrink-0 border-r border-line/80 py-2 text-center"
+                style={{ width: colWidth, flex: "0 0 auto" }}
+              >
                 <div
-                  key={day.date}
-                  className="shrink-0 border-r border-line/80 py-2 text-center"
-                  style={{ width: COL_WIDTH, flex: "0 0 auto" }}
+                  className={`font-medium text-ink ${
+                    viewMode === "standard" ? "text-[13px]" : "text-[11px]"
+                  } ${viewMode === "weekly" ? "whitespace-nowrap" : ""}`}
                 >
-                  <div className="text-[13px] font-medium text-ink">{dateLabel}</div>
-                  <div className="text-xs text-inkMuted">{weekday}</div>
+                  {column.dateLabel}
                 </div>
-              );
-            })}
+                <div
+                  className={`text-inkMuted ${
+                    viewMode === "standard" ? "text-xs" : "text-[10px]"
+                  }`}
+                >
+                  {column.subLabel}
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       </div>
@@ -1786,6 +2066,10 @@ export function EchelonGrid({
               meta
                 ? `；今日涨停 ${meta.latestCount} 家 · 最高 ${meta.latestMaxBoard} 板 · 活口 ${meta.latestAliveCount} · 封板率 ${Math.round(meta.latestSealRate * 100)}% · 跟踪 ${group.rows.length} 只`
                 : ""
+            }${
+              meta && meta.prevCount !== undefined && meta.prevMaxBoard !== undefined
+                ? `；较前一交易日：涨停 ${signedDelta(meta.latestCount - meta.prevCount)} · 最高板 ${maxBoardDeltaArrow(meta.latestMaxBoard - meta.prevMaxBoard)}`
+                : ""
             }`;
             return (
               <section
@@ -1794,7 +2078,7 @@ export function EchelonGrid({
                 className={`border-b border-line/80 ${ended ? "opacity-75" : ""}`}
               >
                 <div
-                  className="relative flex h-16 items-stretch bg-surface/90 hover:bg-line/80"
+                  className={`relative flex ${density.headHeightClass} items-stretch bg-surface/90 hover:bg-line/80`}
                   onMouseEnter={() => setHoveredGroupKey(group.key)}
                   onMouseLeave={() =>
                     setHoveredGroupKey((prev) => (prev === group.key ? null : prev))
@@ -1804,7 +2088,7 @@ export function EchelonGrid({
                 <button
                   type="button"
                   onClick={() => toggleTheme(group.key)}
-                  className="flex h-16 min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 pr-16 text-left"
+                  className="flex h-full min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 pr-16 text-left"
                 >
                     <span className="flex w-full min-w-0 items-start gap-1.5">
                       <span className="mt-0.5 shrink-0 text-[13px] text-inkMuted" aria-hidden>
@@ -1884,18 +2168,50 @@ export function EchelonGrid({
                         </span>
                       </span>
                     </span>
-                    {isDiscover ? (
+                    {!density.showBoardMeta ? null : isDiscover ? (
                       <span
-                        className="truncate pl-4 pr-2 text-[11px] leading-3 text-inkDim"
+                        className="flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap pl-4 pr-2 text-[11px] leading-3 text-inkDim"
                         title={tooltip}
                       >
-                        启动 {startDate ? shortDate(startDate) : "-"} · 成组{" "}
-                        {groupedDate
-                          ? shortDate(groupedDate)
-                          : startDate
-                            ? shortDate(startDate)
-                            : "-"}{" "}
-                        · 今日涨停 {meta ? meta.latestCount : "-"}
+                        {meta ? (
+                          <span
+                            className={`shrink-0 font-medium ${
+                              meta.rank < 3 ? "text-accent" : "text-inkDim"
+                            }`}
+                          >
+                            #{meta.rank + 1}
+                          </span>
+                        ) : null}
+                        <span className="shrink-0">·</span>
+                        <span className="shrink-0">
+                          涨停 {meta ? meta.latestCount : "-"}
+                        </span>
+                        {meta && meta.prevCount !== undefined ? (
+                          <span
+                            className={`shrink-0 ${deltaColorClass(
+                              meta.latestCount - meta.prevCount
+                            )}`}
+                          >
+                            ({signedDelta(meta.latestCount - meta.prevCount)})
+                          </span>
+                        ) : null}
+                        <span className="shrink-0">·</span>
+                        <span className="shrink-0">
+                          最高 {meta ? `${meta.latestMaxBoard}板` : "-"}
+                        </span>
+                        {meta && meta.prevMaxBoard !== undefined ? (
+                          <span
+                            className={`shrink-0 ${deltaColorClass(
+                              meta.latestMaxBoard - meta.prevMaxBoard
+                            )}`}
+                          >
+                            ({maxBoardDeltaArrow(meta.latestMaxBoard - meta.prevMaxBoard)})
+                          </span>
+                        ) : null}
+                        <span className="shrink-0">·</span>
+                        <span className="min-w-0 truncate">
+                          启动 {startDate ? shortDate(startDate) : "-"}
+                        </span>
                       </span>
                     ) : (
                       <>
@@ -2032,7 +2348,7 @@ export function EchelonGrid({
                                   startStockDrag(event, group.key, row, group.rows)
                               : undefined
                           }
-                          className={`group/row relative flex min-h-[48px] cursor-pointer select-none flex-col justify-center border-b border-line/40 py-1 pl-9 pr-6 last:border-b-0 hover:bg-line/40 active:bg-line/50 ${
+                          className={`group/row relative flex ${stockRowHeightClass} cursor-pointer select-none flex-col justify-center border-b border-line/40 py-1 pl-9 pr-6 last:border-b-0 hover:bg-line/40 active:bg-line/50 ${
                             isDragging
                               ? "z-30 cursor-grabbing bg-accent/15 ring-2 ring-inset ring-accent/70"
                               : isSelected
@@ -2149,14 +2465,95 @@ export function EchelonGrid({
                   className="border-b border-line/80"
                 >
                   <div className="flex bg-surface/20">
-                    {days.map((day) => {
-                      const stage = personalOn ? stageForGroup(group.key, day.date) : undefined;
+                    {columns.map((column) => {
+                      if (viewMode === "weekly") {
+                        const stagesInWeek = personalOn
+                          ? collectWeekStages(column.dates, (date) =>
+                              stageForGroup(group.key, date)
+                            )
+                          : [];
+                        const lastStage = stagesInWeek[stagesInWeek.length - 1];
+                        const stageText = stagesInWeek.join("→");
+                        const targetDate = column.dates[column.dates.length - 1];
+                        const perDay = personalOn
+                          ? column.dates
+                              .map((date) => ({
+                                date,
+                                stage: stageForGroup(group.key, date),
+                              }))
+                              .filter((item) => item.stage)
+                          : [];
+                        const weekTooltip =
+                          perDay.length > 0
+                            ? `本周周期：${perDay
+                                .map((item) => `${item.date.slice(5)} ${item.stage}`)
+                                .join("、")}`
+                            : "";
+                        return (
+                          <div
+                            key={column.key}
+                            className="shrink-0 border-r border-line/30"
+                            style={{ width: colWidth, flex: "0 0 auto" }}
+                          >
+                            {editable ? (
+                              <button
+                                type="button"
+                                onPointerDown={(event) => event.stopPropagation()}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  openStageMenu(
+                                    group.key,
+                                    targetDate,
+                                    event.currentTarget,
+                                    boardName
+                                  );
+                                }}
+                                title={`${weekTooltip ? `${weekTooltip}；` : ""}点击填写 ${targetDate} 板块周期`}
+                                className={`group flex ${density.headHeightClass} w-full items-center justify-center px-1 text-[11px] transition-colors ${
+                                  lastStage
+                                    ? `${STAGE_CELL_CLASS[lastStage]} hover:brightness-95 dark:hover:brightness-110`
+                                    : "text-inkDim hover:bg-line/40"
+                                }`}
+                              >
+                                {stageText ? (
+                                  <span className="w-full truncate text-center text-[10px] font-semibold leading-tight tracking-wide">
+                                    {stageText}
+                                  </span>
+                                ) : (
+                                  <span className="text-[13px] text-inkDim/0 transition-colors group-hover:text-inkDim/70">
+                                    ＋
+                                  </span>
+                                )}
+                              </button>
+                            ) : (
+                              <div
+                                title={weekTooltip || undefined}
+                                className={`flex ${density.headHeightClass} w-full items-center justify-center px-1 text-[11px] ${
+                                  lastStage ? STAGE_CELL_CLASS[lastStage] : "text-inkDim"
+                                }`}
+                              >
+                                {stageText ? (
+                                  <span className="w-full truncate text-center text-[10px] font-semibold leading-tight tracking-wide">
+                                    {stageText}
+                                  </span>
+                                ) : isCollapsed ? (
+                                  "…"
+                                ) : null}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      }
+                      const date = column.dates[0];
+                      const stage = personalOn
+                        ? stageForGroup(group.key, date)
+                        : undefined;
                       const stageLabel = boardName;
                       return (
                         <div
-                          key={day.date}
+                          key={column.key}
                           className="shrink-0 border-r border-line/30"
-                          style={{ width: COL_WIDTH, flex: "0 0 auto" }}
+                          style={{ width: colWidth, flex: "0 0 auto" }}
                         >
                           {editable ? (
                             <button
@@ -2167,17 +2564,17 @@ export function EchelonGrid({
                                 event.stopPropagation();
                                 openStageMenu(
                                   group.key,
-                                  day.date,
+                                  date,
                                   event.currentTarget,
                                   stageLabel
                                 );
                               }}
                               title={
                                 stage
-                                  ? `板块周期：${stage}（${day.date}），点击修改`
-                                  : `点击填写 ${day.date} 板块周期`
+                                  ? `板块周期：${stage}（${date}），点击修改`
+                                  : `点击填写 ${date} 板块周期`
                               }
-                              className={`group flex h-16 w-full items-center justify-center px-1 text-[11px] transition-colors ${
+                              className={`group flex ${density.headHeightClass} w-full items-center justify-center px-1 text-[11px] transition-colors ${
                                 stage
                                   ? `${STAGE_CELL_CLASS[stage]} hover:brightness-95 dark:hover:brightness-110`
                                   : "text-inkDim hover:bg-line/40"
@@ -2198,9 +2595,9 @@ export function EchelonGrid({
                           ) : (
                             <div
                               title={
-                                stage ? `板块周期：${stage}（${day.date}）` : undefined
+                                stage ? `板块周期：${stage}（${date}）` : undefined
                               }
-                              className={`flex h-16 w-full items-center justify-center px-1 text-[11px] ${
+                              className={`flex ${density.headHeightClass} w-full items-center justify-center px-1 text-[11px] ${
                                 stage ? STAGE_CELL_CLASS[stage] : "text-inkDim"
                               }`}
                             >
@@ -2223,11 +2620,15 @@ export function EchelonGrid({
                           <DataRow
                             key={row.id}
                             row={row}
-                            days={days}
+                            columns={columns}
+                            colWidth={colWidth}
+                            viewMode={viewMode}
+                            rowHeightClass={stockRowHeightClass}
                             selected={
                               selected?.boardKey === group.key &&
                               selected.thscode === row.thscode
                             }
+                            showSealDetail={mode !== "discover"}
                             onSelect={(target) =>
                               setSelected({ boardKey: group.key, thscode: target.thscode })
                             }
@@ -2237,7 +2638,7 @@ export function EchelonGrid({
                       : mode === "tracked"
                         ? (
                             <div
-                              className="flex h-16 items-center justify-center gap-3 border-b border-line/40 px-4 text-xs text-inkDim"
+                              className={`flex ${density.headHeightClass} items-center justify-center gap-3 border-b border-line/40 px-4 text-xs text-inkDim`}
                               style={{ width: dataWidth }}
                             >
                               <span>暂无跟踪股票，可调整股票或等待板块新增</span>

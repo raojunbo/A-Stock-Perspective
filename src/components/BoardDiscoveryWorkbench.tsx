@@ -2,8 +2,16 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EchelonGrid } from "@/components/EchelonGrid";
+import { MarketSentimentBar } from "@/components/workbench/MarketSentimentBar";
 import { buildEchelonGrid } from "@/lib/echelon";
 import { buildSnapshotFromBoardData } from "@/lib/board-snapshot";
+import {
+  DEFAULT_GRID_VIEW_MODE,
+  loadGridViewMode,
+  setGridViewMode,
+  subscribeGridViewMode,
+  type GridViewMode,
+} from "@/lib/grid-view";
 import { MonthCalendarPicker } from "@/components/workbench/MonthCalendarPicker";
 import {
   currentShanghaiMonth,
@@ -28,6 +36,7 @@ import { loadDiscoverMonthDataAction } from "@/app/workbench/tabs-actions";
 import type {
   BoardRegistry,
   BoardStockRecord,
+  MarketDailyStat,
   StockDailyPrice,
 } from "@/lib/types";
 
@@ -35,6 +44,8 @@ type Props = {
   registry: BoardRegistry;
   boardStocks: BoardStockRecord[];
   stockPricesByDay: Record<string, Record<string, StockDailyPrice>>;
+  /** 全市场每日情绪统计（trade_date -> 统计） */
+  marketStatsByDay: Record<string, MarketDailyStat>;
   /** 行情表最早交易日：用于限定可选月份范围 */
   earliestTradeDate?: string | null;
   trackedSourceBoardKeys: string[];
@@ -49,6 +60,7 @@ export function BoardDiscoveryWorkbench({
   registry,
   boardStocks,
   stockPricesByDay,
+  marketStatsByDay,
   earliestTradeDate,
   trackedSourceBoardKeys,
   trackedBoardIdBySource,
@@ -56,6 +68,7 @@ export function BoardDiscoveryWorkbench({
   onViewTracked,
 }: Props) {
   const [showPower, setShowPower] = useState(false);
+  const [viewMode, setViewMode] = useState<GridViewMode>(DEFAULT_GRID_VIEW_MODE);
   const [keyword, setKeyword] = useState("");
   const [localSourceKeys, setLocalSourceKeys] = useState<string[]>([]);
   const [localBoardIds, setLocalBoardIds] = useState<Record<string, string>>({});
@@ -92,8 +105,9 @@ export function BoardDiscoveryWorkbench({
         registry,
         boardStocks,
         stockPricesByDay,
+        marketStatsByDay,
       }),
-    [initialMonth, registry, boardStocks, stockPricesByDay]
+    [initialMonth, registry, boardStocks, stockPricesByDay, marketStatsByDay]
   );
 
   const [selectedMonth, setSelectedMonth] = useState(initialMonth);
@@ -136,6 +150,12 @@ export function BoardDiscoveryWorkbench({
     },
     [selectedMonth, initialMonth, initialMonthData, monthData.month]
   );
+
+  // 网格视图模式：读取本地偏好并订阅变化，与板块跟踪页同步
+  useEffect(() => {
+    setViewMode(loadGridViewMode());
+    return subscribeGridViewMode(setViewMode);
+  }, []);
 
   useEffect(() => {
     if (canPersist) return;
@@ -335,6 +355,12 @@ export function BoardDiscoveryWorkbench({
 
   return (
     <div className="flex min-w-0 flex-col gap-2">
+      {latestDate ? (
+        <MarketSentimentBar
+          date={latestDate}
+          stat={monthData.marketStatsByDay[latestDate]}
+        />
+      ) : null}
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
         <div className="flex flex-wrap items-center gap-2">
           <MonthCalendarPicker
@@ -433,6 +459,8 @@ export function BoardDiscoveryWorkbench({
           onTrackBoard={handleTrackBoard}
           onOpenTrackedBoard={handleOpenTrackedBoard}
           keyboardEnabled
+          viewMode={viewMode}
+          onViewModeChange={setGridViewMode}
         />
       )}
     </div>

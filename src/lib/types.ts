@@ -39,6 +39,15 @@ export type LimitDownPoolItem = {
   price_change_ratio_pct: number;
 };
 
+/** 全市场每日情绪统计（market_daily_stats 一行） */
+export type MarketDailyStat = {
+  tradeDate: string;
+  limitUpCount: number;
+  limitDownCount: number;
+  limitBreakCount: number;
+  continuedCount: number;
+};
+
 export type TradingDay = {
   date: string; // YYYY-MM-DD
   dateMs: number;
@@ -55,6 +64,14 @@ export type CellDisplay = {
   /** 非涨停日收盘价（来自 stock_daily_prices） */
   closePrice?: number;
   limitUpBoardStyle?: LimitUpBoardStyle;
+  /** 涨停日封板时间（HH:MM） */
+  limitUpTime?: string;
+  /** 涨停日当前封单额（元） */
+  sealMoney?: number;
+  /** 涨停日盘中最高封单额（元） */
+  maxSealMoney?: number;
+  /** 涨停日开板（炸板）次数，0 表示未炸 */
+  openTimes?: number | null;
 };
 
 /** 个股辨识度（人工标记，后续由盘后作业自动生成） */
@@ -175,6 +192,10 @@ export type BoardMetaSummary = {
   latestAliveCount: number;
   latestSealRate: number;
   peakCount: number;
+  /** 前一交易日涨停家数（环比用，无前一交易日时为 0） */
+  prevCount?: number;
+  /** 前一交易日最高板（环比用，无前一交易日时为 0） */
+  prevMaxBoard?: number;
 };
 
 /** 分词台账条目：当日拆出的每个 token（含被过滤的），供分词优化回溯 */

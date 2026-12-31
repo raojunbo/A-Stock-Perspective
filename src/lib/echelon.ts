@@ -87,6 +87,11 @@ function buildDayCells(
       isLimitUp,
       isLimitDown: false,
       limitUpBoardStyle,
+      limitUpTime: isLimitUp && item.limit_up_time ? item.limit_up_time : undefined,
+      sealMoney: isLimitUp && item.seal_money > 0 ? item.seal_money : undefined,
+      maxSealMoney:
+        isLimitUp && item.max_seal_money > 0 ? item.max_seal_money : undefined,
+      openTimes: isLimitUp ? item.open_times ?? undefined : undefined,
     });
   }
 
