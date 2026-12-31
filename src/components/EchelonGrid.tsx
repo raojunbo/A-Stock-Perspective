@@ -58,8 +58,8 @@ const GRID_DENSITY: Record<
 > = {
   standard: {
     colWidth: 126,
-    headHeightClass: "h-16",
-    stockRowClass: "min-h-[60px]",
+    headHeightClass: "h-14",
+    stockRowClass: "min-h-[48px]",
     showBoardMeta: true,
   },
   compact: {
@@ -374,10 +374,10 @@ function CellContent({
   }
   return (
     <div
-      className={`flex ${rowHeightClass} flex-col justify-center gap-0.5 border-b border-line/40 px-2 py-1`}
+      className={`flex ${rowHeightClass} flex-col justify-center gap-0 border-b border-line/40 px-2 py-0.5`}
     >
       <div
-        className={`flex min-w-0 items-center gap-1 text-[15px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
+        className={`flex min-w-0 items-center gap-1 text-[15px] font-semibold leading-4 ${colors?.fg ?? "text-ink"}`}
       >
         <span className="truncate">{cell.name}</span>
       </div>
@@ -394,7 +394,7 @@ function CellContent({
       ) : null}
       {sealDetail ? (
         <div
-          className={`truncate text-[10px] leading-tight opacity-80 ${
+          className={`truncate text-[10px] leading-3 opacity-80 ${
             colors?.subFg ?? "text-amber-800 dark:text-amber-200"
           }`}
           title={sealDetail.full}
@@ -574,12 +574,7 @@ export function EchelonGrid({
   const personalOn = personalEnabled && !isDiscover;
   const density = GRID_DENSITY[viewMode];
   const colWidth = density.colWidth;
-  const stockRowHeightClass =
-    viewMode === "standard"
-      ? isDiscover
-        ? "min-h-[48px]"
-        : "min-h-[60px]"
-      : density.stockRowClass;
+  const stockRowHeightClass = density.stockRowClass;
   const columns = useMemo(
     () => buildDayColumns(days, viewMode),
     [days, viewMode]
