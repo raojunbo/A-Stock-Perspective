@@ -1775,8 +1775,8 @@ export function EchelonGrid({
       moved: false,
       pointerId: event.pointerId,
     };
-    setDragging(true);
-    // 不在按下时立即捕获指针，否则单元格等子元素的 click 不会触发
+    // 按下时不立即改变状态/捕获指针，避免干扰单元格（含周期阶段按钮）的 click；
+    // 确认拖动超过阈值后才进入拖拽态并捕获指针
   };
 
   const onDragMove = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -1785,6 +1785,7 @@ export function EchelonGrid({
     const dx = event.clientX - state.startX;
     if (!state.moved && Math.abs(dx) > 3) {
       state.moved = true;
+      setDragging(true);
       // 确认是拖动后再捕获指针，避免干扰点击
       event.currentTarget.setPointerCapture(state.pointerId);
     }
@@ -2512,8 +2513,6 @@ export function EchelonGrid({
                           {editable ? (
                             <button
                               type="button"
-                              // 阻止冒泡到滚动区的拖拽逻辑（pointerdown 会触发 setDragging 并可能让 Safari 误判为拖动而吞掉 click）
-                              onPointerDown={(event) => event.stopPropagation()}
                               onClick={(event) => {
                                 event.stopPropagation();
                                 openStageMenu(
