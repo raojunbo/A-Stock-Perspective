@@ -2309,7 +2309,9 @@ export function EchelonGrid({
                     }
                     toggleTheme(group.key);
                   }}
-                  className="flex h-full min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 pr-16 text-left"
+                  className={`flex h-full min-w-0 flex-1 flex-col justify-center gap-0.5 overflow-hidden px-2 text-left ${
+                    isDiscover ? "pr-16" : "pr-2"
+                  }`}
                 >
                     <span className="flex w-full min-w-0 items-start gap-1.5">
                       <span className="mt-0.5 shrink-0 text-[13px] text-inkMuted" aria-hidden>
@@ -2494,23 +2496,7 @@ export function EchelonGrid({
                   >
                     {trackedState ? "已跟踪" : "去跟踪"}
                   </button>
-                ) : (
-                  <>
-                    {!virtual && info?.status !== "ended" ? (
-                      <button
-                        type="button"
-                        data-board-action
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onManageStocks?.(group.key);
-                        }}
-                        className="absolute bottom-1 right-1 shrink-0 whitespace-nowrap rounded border border-line px-1.5 py-0.5 text-[10px] leading-none text-inkMuted transition-colors hover:border-accent/40 hover:text-accent"
-                      >
-                        调整股票
-                      </button>
-                    ) : null}
-                  </>
-                )}
+                ) : null}
                 </div>
                 {!isCollapsed
                   ? group.rows.map((row, indexInGroup) => {
