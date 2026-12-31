@@ -369,9 +369,9 @@ export function TrackedBoardsWorkbench({
     return targets;
   }, [stocks, merged.aliasByBoardKey, customBoards]);
 
-  // 全景（按周聚合）模式展示全部已加载日期与全部跟踪板块，不受「显示最近 N」限制
+  // 全景（极窄色块列）模式展示全部已加载日期与全部跟踪板块，不受「显示最近 N」限制
   const effectiveRangeId: TimeRangePresetId =
-    viewMode === "weekly" ? "all" : rangeId;
+    viewMode === "overview" ? "all" : rangeId;
 
   // 「显示最近 N」按成组日筛选板块：取最近 N 个交易日窗口的起始日，成组日早于它的板块不展示
   const rangeStartDate = useMemo(() => {
@@ -410,7 +410,7 @@ export function TrackedBoardsWorkbench({
         stockPricesByDay,
         // 全景模式取消 66 个交易日截断，用全部已加载行情构建快照（不新增服务端查询）
         windowSize:
-          viewMode === "weekly" ? Number.MAX_SAFE_INTEGER : undefined,
+          viewMode === "overview" ? Number.MAX_SAFE_INTEGER : undefined,
       }),
     [rangeRegistry, rangeStocks, stockPricesByDay, viewMode]
   );
@@ -1229,9 +1229,9 @@ export function TrackedBoardsWorkbench({
               onChange={(event) =>
                 setRangeId(event.target.value as TimeRangePresetId)
               }
-              disabled={viewMode === "weekly"}
+              disabled={viewMode === "overview"}
               title={
-                viewMode === "weekly"
+                viewMode === "overview"
                   ? "全景模式展示全部可用日期"
                   : undefined
               }

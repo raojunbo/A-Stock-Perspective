@@ -34,11 +34,9 @@ import { boardRowId, formatBoardLabel } from "@/lib/board-label";
 import {
   GRID_VIEW_MODE_OPTIONS,
   buildDayColumns,
-  collectWeekStages,
   compactCellText,
   compactStockName,
-  summarizeWeekCells,
-  weeklyCellTooltip,
+  overviewCellText,
   type GridViewMode,
 } from "@/lib/grid-view";
 import type { StockDailyPrice } from "@/lib/types";
@@ -71,8 +69,8 @@ const GRID_DENSITY: Record<
     stockRowClass: "min-h-[37px]",
     showBoardMeta: false,
   },
-  weekly: {
-    colWidth: 92,
+  overview: {
+    colWidth: 28,
     headHeightClass: "h-12",
     stockRowClass: "min-h-[37px]",
     showBoardMeta: false,
@@ -325,7 +323,7 @@ function CellContent({
 }: {
   cell: CellDisplay;
   colors: CellColorClass | null;
-  variant?: "standard" | "compact";
+  variant?: "standard" | "compact" | "overview";
   rowHeightClass: string;
   showSealDetail?: boolean;
 }) {
@@ -333,6 +331,23 @@ function CellContent({
     ? LIMIT_UP_STYLE_DESCRIPTIONS[cell.limitUpBoardStyle]
     : undefined;
   const sealDetail = showSealDetail ? buildSealDetail(cell) : null;
+  if (variant === "overview") {
+    const fullTitle = [cell.name, cell.subline, sealDetail?.full]
+      .filter(Boolean)
+      .join(" · ");
+    return (
+      <div
+        title={fullTitle || undefined}
+        className={`flex ${rowHeightClass} items-center justify-center border-b border-line/40`}
+      >
+        <span
+          className={`max-w-full truncate text-[10px] font-semibold leading-none ${colors?.fg ?? "text-ink"}`}
+        >
+          {overviewCellText(cell)}
+        </span>
+      </div>
+    );
+  }
   if (variant === "compact") {
     const fullTitle = [cell.name, cell.subline, sealDetail?.full]
       .filter(Boolean)
@@ -432,43 +447,6 @@ function DataRow({
       }}
     >
       {columns.map((column) => {
-        if (viewMode === "weekly") {
-          const summary = summarizeWeekCells(column.dates, row.cells);
-          const colors = summary ? cellColorClass(summary.strongest) : null;
-          return (
-            <div
-              key={column.key}
-              className={`shrink-0 border-r border-line/40 ${
-                colors ? colors.bg : ""
-              } ${colors?.ring ?? ""}`}
-              style={{ width: colWidth, flex: "0 0 auto" }}
-            >
-              {summary ? (
-                <div
-                  title={weeklyCellTooltip(summary.weekCells)}
-                  className={`flex ${rowHeightClass} flex-col items-center justify-center gap-0.5 border-b border-line/40 px-1`}
-                >
-                  <span
-                    className={`max-w-full truncate text-[13px] font-semibold leading-tight ${colors?.fg ?? "text-ink"}`}
-                  >
-                    {compactCellText(summary.strongest)}
-                  </span>
-                  {summary.limitUpCount >= 2 ? (
-                    <span
-                      className={`text-[10px] leading-none ${
-                        colors?.subFg ?? "text-inkMuted"
-                      }`}
-                    >
-                      涨停×{summary.limitUpCount}
-                    </span>
-                  ) : null}
-                </div>
-              ) : (
-                <div className={`${rowHeightClass} border-b border-line/40`} />
-              )}
-            </div>
-          );
-        }
         const date = column.dates[0];
         const cell = row.cells[date];
         const colors = cell ? cellColorClass(cell) : null;
@@ -484,7 +462,7 @@ function DataRow({
               <CellContent
                 cell={cell}
                 colors={colors}
-                variant={viewMode === "compact" ? "compact" : "standard"}
+                variant={viewMode}
                 rowHeightClass={rowHeightClass}
                 showSealDetail={showSealDetail}
               />
@@ -1836,8 +1814,8 @@ export function EchelonGrid({
     const scrollToEnd = () => {
       syncGutter();
       // 全景模式从最早一列开始展示，便于从周期起点看全貌；其余模式保持停在最新日期
-      pinnedToEnd.current = viewMode !== "weekly";
-      main.scrollLeft = viewMode === "weekly" ? 0 : main.scrollWidth;
+      pinnedToEnd.current = viewMode !== "overview";
+      main.scrollLeft = viewMode === "overview" ? 0 : main.scrollWidth;
     };
 
     const first = requestAnimationFrame(() => {
@@ -1879,7 +1857,7 @@ export function EchelonGrid({
       }`}
     >
       <div className="flex min-w-0 flex-col">
-      {/* 视图切换条：标准逐日详版 / 紧凑窄列 / 全景按周聚合 + 最早最新跳转 */}
+      {/* 视图切换条：标准逐日详版 / 紧凑窄列 / 全景极窄色块列 + 最早最新跳转 */}
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-2 py-1.5">
         <div className="flex items-center gap-1.5">
           <span className="text-[11px] text-inkDim">视图</span>
@@ -1905,9 +1883,9 @@ export function EchelonGrid({
             })}
           </div>
         </div>
-        {viewMode === "weekly" ? (
+        {viewMode === "overview" ? (
           <span className="hidden text-[11px] text-inkDim md:inline">
-            全景按周聚合，一屏回看完整周期
+            全景：一天一列极窄色块，一屏看更多交易日，悬停看明细
           </span>
         ) : null}
         <div className="ml-auto flex items-center gap-1">
@@ -1995,14 +1973,22 @@ export function EchelonGrid({
               >
                 <div
                   className={`font-medium text-ink ${
-                    viewMode === "standard" ? "text-[13px]" : "text-[11px]"
-                  } ${viewMode === "weekly" ? "whitespace-nowrap" : ""}`}
+                    viewMode === "standard"
+                      ? "text-[13px]"
+                      : viewMode === "overview"
+                        ? "whitespace-nowrap text-[9px]"
+                        : "text-[11px]"
+                  }`}
                 >
                   {column.dateLabel}
                 </div>
                 <div
                   className={`text-inkMuted ${
-                    viewMode === "standard" ? "text-xs" : "text-[10px]"
+                    viewMode === "standard"
+                      ? "text-xs"
+                      : viewMode === "overview"
+                        ? "text-[9px]"
+                        : "text-[10px]"
                   }`}
                 >
                   {column.subLabel}
@@ -2477,84 +2463,6 @@ export function EchelonGrid({
                 >
                   <div className="flex bg-surface/20">
                     {columns.map((column) => {
-                      if (viewMode === "weekly") {
-                        const stagesInWeek = personalOn
-                          ? collectWeekStages(column.dates, (date) =>
-                              stageForGroup(group.key, date)
-                            )
-                          : [];
-                        const lastStage = stagesInWeek[stagesInWeek.length - 1];
-                        const stageText = stagesInWeek.join("→");
-                        const targetDate = column.dates[column.dates.length - 1];
-                        const perDay = personalOn
-                          ? column.dates
-                              .map((date) => ({
-                                date,
-                                stage: stageForGroup(group.key, date),
-                              }))
-                              .filter((item) => item.stage)
-                          : [];
-                        const weekTooltip =
-                          perDay.length > 0
-                            ? `本周周期：${perDay
-                                .map((item) => `${item.date.slice(5)} ${item.stage}`)
-                                .join("、")}`
-                            : "";
-                        return (
-                          <div
-                            key={column.key}
-                            className="shrink-0 border-r border-line/30"
-                            style={{ width: colWidth, flex: "0 0 auto" }}
-                          >
-                            {editable ? (
-                              <button
-                                type="button"
-                                onPointerDown={(event) => event.stopPropagation()}
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  openStageMenu(
-                                    group.key,
-                                    targetDate,
-                                    event.currentTarget,
-                                    boardName
-                                  );
-                                }}
-                                title={`${weekTooltip ? `${weekTooltip}；` : ""}点击填写 ${targetDate} 板块周期`}
-                                className={`group flex ${density.headHeightClass} w-full items-center justify-center px-1 text-[11px] transition-colors ${
-                                  lastStage
-                                    ? `${STAGE_CELL_CLASS[lastStage]} hover:brightness-95 dark:hover:brightness-110`
-                                    : "text-inkDim hover:bg-line/40"
-                                }`}
-                              >
-                                {stageText ? (
-                                  <span className="w-full truncate text-center text-[10px] font-semibold leading-tight tracking-wide">
-                                    {stageText}
-                                  </span>
-                                ) : (
-                                  <span className="text-[13px] text-inkDim/0 transition-colors group-hover:text-inkDim/70">
-                                    ＋
-                                  </span>
-                                )}
-                              </button>
-                            ) : (
-                              <div
-                                title={weekTooltip || undefined}
-                                className={`flex ${density.headHeightClass} w-full items-center justify-center px-1 text-[11px] ${
-                                  lastStage ? STAGE_CELL_CLASS[lastStage] : "text-inkDim"
-                                }`}
-                              >
-                                {stageText ? (
-                                  <span className="w-full truncate text-center text-[10px] font-semibold leading-tight tracking-wide">
-                                    {stageText}
-                                  </span>
-                                ) : isCollapsed ? (
-                                  "…"
-                                ) : null}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      }
                       const date = column.dates[0];
                       const stage = personalOn
                         ? stageForGroup(group.key, date)
@@ -2592,7 +2500,11 @@ export function EchelonGrid({
                               }`}
                             >
                               {stage ? (
-                                <span className="whitespace-nowrap text-xs font-semibold tracking-wide">
+                                <span
+                                  className={`whitespace-nowrap font-semibold tracking-wide ${
+                                    viewMode === "overview" ? "text-[9px]" : "text-xs"
+                                  }`}
+                                >
                                   {stage}
                                 </span>
                               ) : isCollapsed ? (
@@ -2613,7 +2525,11 @@ export function EchelonGrid({
                               }`}
                             >
                               {stage ? (
-                                <span className="whitespace-nowrap text-xs font-semibold tracking-wide">
+                                <span
+                                  className={`whitespace-nowrap font-semibold tracking-wide ${
+                                    viewMode === "overview" ? "text-[9px]" : "text-xs"
+                                  }`}
+                                >
                                   {stage}
                                 </span>
                               ) : isCollapsed ? (
