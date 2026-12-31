@@ -1031,19 +1031,22 @@ export function EchelonGrid({
     thscode: string;
   } | null>(null);
 
-  /** 点击表头选中的日期列：整列闪光提示（再次点击同一列取消） */
+  /** 点击表头后整列闪光提示：闪光结束后自动清除，不保留选中态 */
   const [flashColumn, setFlashColumn] = useState<{
     date: string;
     seq: number;
   } | null>(null);
   const flashSeqRef = useRef(0);
-  const toggleColumnFlash = useCallback((date: string) => {
-    setFlashColumn((prev) => {
-      if (prev?.date === date) return null;
-      flashSeqRef.current += 1;
-      return { date, seq: flashSeqRef.current };
-    });
+  const flashColumnOf = useCallback((date: string) => {
+    flashSeqRef.current += 1;
+    setFlashColumn({ date, seq: flashSeqRef.current });
   }, []);
+
+  useEffect(() => {
+    if (!flashColumn) return;
+    const timer = window.setTimeout(() => setFlashColumn(null), 950);
+    return () => window.clearTimeout(timer);
+  }, [flashColumn]);
 
   /** 键盘导航清单：按左栏当前可见且已展开的股票行顺序展开（含筛选 / 置顶 / 自定义排序） */
   const navItems = useMemo(() => {
@@ -1979,43 +1982,44 @@ export function EchelonGrid({
             style={{ width: dataWidth, minWidth: dataWidth }}
           >
             {columns.map((column) => {
-              const active = flashColumn?.date === column.key;
+              const headerFlash = flashColumn?.date === column.key;
               return (
                 <button
-                  key={column.key}
+                  key={
+                    headerFlash
+                      ? `${column.key}-flash-${flashColumn.seq}`
+                      : column.key
+                  }
                   type="button"
-                  onClick={() => toggleColumnFlash(column.key)}
-                  aria-pressed={active}
-                  title={`${active ? "取消高亮" : "高亮"} ${column.dates[0]} 整列`}
-                  className="shrink-0 border-r border-line/80 py-2 text-center transition-colors hover:bg-line/40"
+                  onClick={() => flashColumnOf(column.key)}
+                  title={`高亮 ${column.dates[0]} 整列`}
+                  className={`relative shrink-0 border-r border-line/80 py-2 text-center transition-colors hover:bg-line/40 ${
+                    headerFlash ? "col-flash" : ""
+                  }`}
                   style={{ width: colWidth, flex: "0 0 auto" }}
                 >
-                  <div
-                    className={`font-medium ${
-                      active ? "text-accent" : "text-ink"
-                    } ${
-                      viewMode === "standard"
-                        ? "text-[13px]"
-                        : viewMode === "overview"
-                          ? "whitespace-nowrap text-[9px]"
-                          : "text-[11px]"
-                    }`}
-                  >
-                    {column.dateLabel}
-                  </div>
-                  <div
-                    className={`${
-                      active ? "text-accent" : "text-inkMuted"
-                    } ${
-                      viewMode === "standard"
-                        ? "text-xs"
-                        : viewMode === "overview"
-                          ? "text-[9px]"
-                          : "text-[10px]"
-                    }`}
-                  >
-                    {column.subLabel}
-                  </div>
+                <div
+                  className={`font-medium text-ink ${
+                    viewMode === "standard"
+                      ? "text-[13px]"
+                      : viewMode === "overview"
+                        ? "whitespace-nowrap text-[9px]"
+                        : "text-[11px]"
+                  }`}
+                >
+                  {column.dateLabel}
+                </div>
+                <div
+                  className={`text-inkMuted ${
+                    viewMode === "standard"
+                      ? "text-xs"
+                      : viewMode === "overview"
+                        ? "text-[9px]"
+                        : "text-[10px]"
+                  }`}
+                >
+                  {column.subLabel}
+                </div>
                 </button>
               );
             })}
