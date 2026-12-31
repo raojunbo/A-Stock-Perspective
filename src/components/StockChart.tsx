@@ -180,7 +180,17 @@ export function StockChart({
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="border-b border-line px-3 py-2.5">
         <div className="flex items-start justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭图表，返回板块表格"
+            title="关闭图表，返回板块表格（Esc）"
+            className="flex shrink-0 items-center gap-1 rounded-md border border-line px-2 py-1 text-[11px] text-inkMuted transition-colors hover:border-accent/40 hover:bg-accent/10 hover:text-accent"
+          >
+            关闭
+            <span aria-hidden>✕</span>
+          </button>
+          <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
             <span className="truncate text-[15px] font-semibold text-ink" title={name}>
               {name}
             </span>
@@ -192,16 +202,6 @@ export function StockChart({
               </span>
             ) : null}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭图表，返回板块表格"
-            title="关闭图表，返回板块表格（Esc）"
-            className="flex shrink-0 items-center gap-1 rounded-md border border-line px-2 py-1 text-[11px] text-inkMuted transition-colors hover:border-accent/40 hover:bg-accent/10 hover:text-accent"
-          >
-            关闭
-            <span aria-hidden>✕</span>
-          </button>
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-inkDim">
           <span>{thscode}</span>
