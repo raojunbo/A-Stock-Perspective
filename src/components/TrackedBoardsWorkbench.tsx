@@ -566,15 +566,6 @@ export function TrackedBoardsWorkbench({
     return map;
   }, [boards]);
 
-  const displayFavorites = useMemo(() => {
-    const pinned = boards.filter((board) => Boolean(board.pinnedAt)).map((board) => board.id);
-    const pinnedSet = new Set(pinned);
-    const extra = merged.merges
-      .filter((group) => group.boardKeys.some((key) => pinnedSet.has(key)))
-      .map((group) => mergeBoardKey(group.groupKey));
-    return [...pinned, ...extra];
-  }, [boards, merged.merges]);
-
   const stockOptions = useMemo(
     () => buildStockOptions(baseBoardStocks),
     [baseBoardStocks]
@@ -795,37 +786,6 @@ export function TrackedBoardsWorkbench({
       }
     },
     [boards, stocks, baseBoardStocks, canPersist]
-  );
-
-  const togglePinBoard = useCallback(
-    async (boardKey: string, pinned: boolean) => {
-      const prev = boards;
-      const now = new Date().toISOString();
-      setBoards((current) =>
-        current.map((item) =>
-          item.id === boardKey
-            ? { ...item, pinnedAt: pinned ? now : null, updatedAt: now }
-            : item
-        )
-      );
-      if (!canPersist) return;
-      try {
-        const supabase = createClient();
-        const { error: rpcError } = await rpcWithRetry(supabase, "pin_tracked_board", {
-          p_board_id: boardKey,
-          p_pinned: pinned,
-        });
-        if (rpcError) throw rpcError;
-      } catch (err) {
-        console.warn(
-          "[tracked] 保存置顶失败：",
-          err instanceof Error ? err.message : err
-        );
-        setBoards(prev);
-        setError("保存置顶失败");
-      }
-    },
-    [boards, canPersist]
   );
 
   const renameBoard = useCallback(
@@ -1346,7 +1306,6 @@ export function TrackedBoardsWorkbench({
           showPower={showPower}
           initialMarks={viewMarks}
           marksUserId={userId}
-          initialFavorites={displayFavorites}
           initialStockOrder={initialStockOrder}
           initialBoardOrder={initialBoardOrder}
           initialStages={initialStages}
@@ -1361,9 +1320,6 @@ export function TrackedBoardsWorkbench({
           onManageStocks={(boardKey) => setManageBoardId(boardKey)}
           onEndBoard={(boardKey) => void endBoard(boardKey)}
           onRestoreBoard={(boardKey) => void restoreBoard(boardKey)}
-          onTogglePinBoard={(boardKey, pinned) =>
-            void togglePinBoard(boardKey, pinned)
-          }
           viewMode={viewMode}
           onViewModeChange={setGridViewMode}
         />

@@ -100,7 +100,6 @@ const RECOGNITION_TAG_CLASS: Record<Recognition, string> = {
 };
 
 const RECOGNITION_STORAGE_KEY = "echelon-recognition-v1";
-const FAVORITES_STORAGE_KEY = "echelon-board-favorites-v1";
 const STOCK_ORDER_STORAGE_KEY = "echelon-stock-order-v1";
 const BOARD_ORDER_STORAGE_KEY = "echelon-board-order-v1";
 const STAGE_STORAGE_KEY = "echelon-board-stages-v1";
@@ -143,22 +142,6 @@ function orderRowsByUser(rows: GridRow[], order?: string[]): GridRow[] {
     }))
     .sort((a, b) => a.rank - b.rank || a.index - b.index)
     .map((item) => item.row);
-}
-
-/** 板块标题上的特别关注星标：未关注灰色描边，已关注黄色实心 */
-function FollowStar({ followed }: { followed: boolean }) {
-  return (
-    <svg
-      viewBox="0 0 20 20"
-      className="h-3.5 w-3.5 shrink-0"
-      fill={followed ? "currentColor" : "none"}
-      stroke="currentColor"
-      strokeWidth={1.5}
-      aria-hidden
-    >
-      <path d="M10 1.5l2.6 5.4 5.9.8-4.3 4.1 1.1 5.9-5.3-2.9-5.3 2.9 1.1-5.9L1.5 7.7l5.9-.8L10 1.5z" />
-    </svg>
-  );
 }
 
 function LabelResizeHandle({
@@ -504,8 +487,6 @@ type Props = {
   merges?: BoardMergeGroup[];
   /** 合并板块的行 id（`${boardKey}|${thscode}`）-> 包含该股票的成员跟踪板块 id；右键标记写回成员板块 */
   markTargetsByRow?: Record<string, string[]>;
-  /** 当前用户置顶的跟踪板块 key；无用户时降级为本地 localStorage */
-  initialFavorites?: string[];
   /** 当前用户板块内股票自定义顺序（boardKey -> thscode 数组）；无用户时降级为本地 localStorage */
   initialStockOrder?: Record<string, string[]>;
   /** 当前用户左侧板块自定义顺序（板块/分组 key 数组）；无用户时降级为本地 localStorage */
@@ -528,8 +509,6 @@ type Props = {
   onEndBoard?: (boardKey: string) => void;
   /** 我的跟踪：恢复跟踪 */
   onRestoreBoard?: (boardKey: string) => void;
-  /** 我的跟踪：置顶 / 取消置顶 */
-  onTogglePinBoard?: (boardKey: string, pinned: boolean) => void;
   /** 我的跟踪：没有生效股票的板块（渲染板块头 + 空占位） */
   emptyBoardKeys?: string[];
   /** 我的跟踪：左侧板块行展示信息 */
@@ -557,7 +536,6 @@ export function EchelonGrid({
   marksUserId,
   merges,
   markTargetsByRow,
-  initialFavorites,
   initialStockOrder,
   initialBoardOrder,
   initialStages,
@@ -569,7 +547,6 @@ export function EchelonGrid({
   onManageStocks,
   onEndBoard,
   onRestoreBoard,
-  onTogglePinBoard,
   emptyBoardKeys,
   trackedBoardInfo,
   manualStockKeys,
@@ -842,48 +819,6 @@ export function EchelonGrid({
     }
   }, [recognition, recognitionReady, canPersistRemote, personalOn]);
 
-  // 特别关注：有行 / 有记录即已关注，只用于列表置顶
-  const [favorites, setFavorites] = useState<string[]>(() => initialFavorites ?? []);
-  const [favoritesReady, setFavoritesReady] = useState(false);
-
-  useEffect(() => {
-    if (!personalOn) {
-      setFavoritesReady(true);
-      return;
-    }
-    if (canPersistRemote) {
-      setFavoritesReady(true);
-      return;
-    }
-    try {
-      const raw = window.localStorage.getItem(FAVORITES_STORAGE_KEY);
-      if (raw) {
-        const parsed: unknown = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          const restored = parsed.filter(
-            (key): key is string => typeof key === "string" && key !== ""
-          );
-          // 初始置顶（服务端/本地跟踪板块）优先，本地镜像只补充
-          setFavorites((prev) => [...new Set([...prev, ...restored])]);
-        }
-      }
-    } catch {
-      // 本地关注记录损坏时忽略
-    }
-    setFavoritesReady(true);
-  }, [canPersistRemote, personalOn]);
-
-  useEffect(() => {
-    if (!personalOn || !favoritesReady || canPersistRemote) return;
-    try {
-      window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites));
-    } catch {
-      // 隐私模式等无法写入时忽略
-    }
-  }, [favorites, favoritesReady, canPersistRemote, personalOn]);
-
-  const followedSet = useMemo(() => new Set(favorites), [favorites]);
-
   const [stockOrderReady, setStockOrderReady] = useState(false);
   useEffect(() => {
     if (!personalOn) {
@@ -1051,10 +986,6 @@ export function EchelonGrid({
       const endedDiff =
         Number(infoA?.status === "ended") - Number(infoB?.status === "ended");
       if (endedDiff !== 0) return endedDiff;
-      const pinnedA = followedSet.has(a.key) || Boolean(infoA?.pinnedAt);
-      const pinnedB = followedSet.has(b.key) || Boolean(infoB?.pinnedAt);
-      const pinnedDiff = Number(pinnedB) - Number(pinnedA);
-      if (pinnedDiff !== 0) return pinnedDiff;
       const timeA =
         infoA?.status === "ended"
           ? infoA.endedAt ?? infoA.createdAt
@@ -1083,7 +1014,6 @@ export function EchelonGrid({
   }, [
     themeGroups,
     isDiscover,
-    followedSet,
     boardMeta,
     trackedBoardInfo,
     lifecycleMap,
@@ -1802,29 +1732,6 @@ export function EchelonGrid({
     return () => boardDragCleanupRef.current?.();
   }, []);
 
-  /** 置顶 / 取消置顶：只对个人跟踪板块生效 */
-  const toggleFavorite = (groupKey: string) => {
-    if (!personalOn || isVirtualGroup(groupKey)) return;
-    const wasFollowed = followedSet.has(groupKey);
-    setFavorites((prev) =>
-      wasFollowed
-        ? prev.filter((key) => key !== groupKey)
-        : [...new Set([...prev, groupKey])]
-    );
-    if (!wasFollowed) {
-      // 置顶即移到自定义板块顺序最前并持久化
-      const base =
-        boardOrderRef.current.length > 0
-          ? boardOrderRef.current
-          : allSortedKeysRef.current;
-      const next = [groupKey, ...base.filter((key) => key !== groupKey)];
-      boardOrderRef.current = next;
-      setBoardOrder(next);
-      void persistBoardOrder(next);
-    }
-    onTogglePinBoard?.(groupKey, !wasFollowed);
-  };
-
   /** 跟踪板块行右键菜单（调整股票 / 结束跟踪 / 恢复跟踪） */
   const [boardMenu, setBoardMenu] = useState<{
     boardKey: string;
@@ -1863,8 +1770,6 @@ export function EchelonGrid({
     pointerId: number;
   } | null>(null);
   const [resizingLabel, setResizingLabel] = useState(false);
-  /** 鼠标悬停在哪个板块（左栏标签或右栏数据行）上，用于按需显示该板块的关注星标 */
-  const [hoveredGroupKey, setHoveredGroupKey] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -2343,7 +2248,6 @@ export function EchelonGrid({
             const boardName = meta?.name ?? info?.sourceName ?? group.key;
             const startDate = meta?.startDate ?? info?.sourceStartDate ?? lc?.startDate;
             const groupedDate = meta?.groupedDate ?? info?.sourceGroupedDate;
-            const followed = followedSet.has(group.key) || Boolean(info?.pinnedAt);
             const currentStage = personalOn ? latestStageForGroup(group.key) : undefined;
             const ended = isBoardEnded(group.key);
             const editable = canEditBoard(group.key);
@@ -2389,10 +2293,6 @@ export function EchelonGrid({
                       ? "z-30 cursor-grabbing bg-accent/15 ring-2 ring-inset ring-accent/70"
                       : ""
                   }`}
-                  onMouseEnter={() => setHoveredGroupKey(group.key)}
-                  onMouseLeave={() =>
-                    setHoveredGroupKey((prev) => (prev === group.key ? null : prev))
-                  }
                   onContextMenu={(event) => openBoardMenu(group.key, boardName, event)}
                   onPointerDown={
                     isDiscover
@@ -2607,28 +2507,6 @@ export function EchelonGrid({
                         className="absolute bottom-1 right-1 shrink-0 whitespace-nowrap rounded border border-line px-1.5 py-0.5 text-[10px] leading-none text-inkMuted transition-colors hover:border-accent/40 hover:text-accent"
                       >
                         调整股票
-                      </button>
-                    ) : null}
-                    {personalOn && !ended && !virtual ? (
-                      <button
-                        type="button"
-                        data-board-action
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          toggleFavorite(group.key);
-                        }}
-                        aria-pressed={followed}
-                        aria-label={`${followed ? "取消置顶" : "置顶"} ${boardName}`}
-                        title={followed ? "取消置顶" : "置顶显示"}
-                        className={`absolute right-1 top-1 flex h-5 w-5 items-center justify-center transition-opacity ${
-                          followed ? "text-amber-400" : "text-inkDim hover:text-amber-500"
-                        } ${
-                          hoveredGroupKey === group.key
-                            ? "pointer-events-auto opacity-100"
-                            : "pointer-events-none opacity-0 focus-visible:pointer-events-auto focus-visible:opacity-100"
-                        }`}
-                      >
-                        <FollowStar followed={followed} />
                       </button>
                     ) : null}
                   </>
