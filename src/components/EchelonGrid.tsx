@@ -413,6 +413,7 @@ function DataRow({
   viewMode,
   rowHeightClass,
   selected,
+  flashColumn,
   showSealDetail = false,
   onSelect,
   onContextMenu,
@@ -423,6 +424,8 @@ function DataRow({
   viewMode: GridViewMode;
   rowHeightClass: string;
   selected?: boolean;
+  /** 被点击表头选中的日期列（触发整列闪光） */
+  flashColumn?: { date: string; seq: number } | null;
   showSealDetail?: boolean;
   onSelect?: (row: GridRow) => void;
   onContextMenu?: (
@@ -450,12 +453,13 @@ function DataRow({
         const date = column.dates[0];
         const cell = row.cells[date];
         const colors = cell ? cellColorClass(cell) : null;
+        const flash = flashColumn?.date === date;
         return (
           <div
-            key={column.key}
-            className={`shrink-0 border-r border-line/40 ${
+            key={flash ? `${column.key}-flash-${flashColumn.seq}` : column.key}
+            className={`relative shrink-0 border-r border-line/40 ${
               colors ? colors.bg : ""
-            } ${colors?.ring ?? ""}`}
+            } ${colors?.ring ?? ""} ${flash ? "col-flash" : ""}`}
             style={{ width: colWidth, flex: "0 0 auto" }}
           >
             {cell ? (
@@ -1026,6 +1030,20 @@ export function EchelonGrid({
     boardKey: string;
     thscode: string;
   } | null>(null);
+
+  /** 点击表头选中的日期列：整列闪光提示（再次点击同一列取消） */
+  const [flashColumn, setFlashColumn] = useState<{
+    date: string;
+    seq: number;
+  } | null>(null);
+  const flashSeqRef = useRef(0);
+  const toggleColumnFlash = useCallback((date: string) => {
+    setFlashColumn((prev) => {
+      if (prev?.date === date) return null;
+      flashSeqRef.current += 1;
+      return { date, seq: flashSeqRef.current };
+    });
+  }, []);
 
   /** 键盘导航清单：按左栏当前可见且已展开的股票行顺序展开（含筛选 / 置顶 / 自定义排序） */
   const navItems = useMemo(() => {
@@ -1960,36 +1978,47 @@ export function EchelonGrid({
             className="flex bg-surface/95"
             style={{ width: dataWidth, minWidth: dataWidth }}
           >
-            {columns.map((column) => (
-              <div
-                key={column.key}
-                className="shrink-0 border-r border-line/80 py-2 text-center"
-                style={{ width: colWidth, flex: "0 0 auto" }}
-              >
-                <div
-                  className={`font-medium text-ink ${
-                    viewMode === "standard"
-                      ? "text-[13px]"
-                      : viewMode === "overview"
-                        ? "whitespace-nowrap text-[9px]"
-                        : "text-[11px]"
-                  }`}
+            {columns.map((column) => {
+              const active = flashColumn?.date === column.key;
+              return (
+                <button
+                  key={column.key}
+                  type="button"
+                  onClick={() => toggleColumnFlash(column.key)}
+                  aria-pressed={active}
+                  title={`${active ? "取消高亮" : "高亮"} ${column.dates[0]} 整列`}
+                  className="shrink-0 border-r border-line/80 py-2 text-center transition-colors hover:bg-line/40"
+                  style={{ width: colWidth, flex: "0 0 auto" }}
                 >
-                  {column.dateLabel}
-                </div>
-                <div
-                  className={`text-inkMuted ${
-                    viewMode === "standard"
-                      ? "text-xs"
-                      : viewMode === "overview"
-                        ? "text-[9px]"
-                        : "text-[10px]"
-                  }`}
-                >
-                  {column.subLabel}
-                </div>
-              </div>
-            ))}
+                  <div
+                    className={`font-medium ${
+                      active ? "text-accent" : "text-ink"
+                    } ${
+                      viewMode === "standard"
+                        ? "text-[13px]"
+                        : viewMode === "overview"
+                          ? "whitespace-nowrap text-[9px]"
+                          : "text-[11px]"
+                    }`}
+                  >
+                    {column.dateLabel}
+                  </div>
+                  <div
+                    className={`${
+                      active ? "text-accent" : "text-inkMuted"
+                    } ${
+                      viewMode === "standard"
+                        ? "text-xs"
+                        : viewMode === "overview"
+                          ? "text-[9px]"
+                          : "text-[10px]"
+                    }`}
+                  >
+                    {column.subLabel}
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>
@@ -2463,10 +2492,17 @@ export function EchelonGrid({
                         ? stageForGroup(group.key, date)
                         : undefined;
                       const stageLabel = boardName;
+                      const stageFlash = flashColumn?.date === date;
                       return (
                         <div
-                          key={column.key}
-                          className="shrink-0 border-r border-line/30"
+                          key={
+                            stageFlash
+                              ? `${column.key}-flash-${flashColumn.seq}`
+                              : column.key
+                          }
+                          className={`relative shrink-0 border-r border-line/30 ${
+                            stageFlash ? "col-flash" : ""
+                          }`}
                           style={{ width: colWidth, flex: "0 0 auto" }}
                         >
                           {editable ? (
@@ -2546,6 +2582,7 @@ export function EchelonGrid({
                             colWidth={colWidth}
                             viewMode={viewMode}
                             rowHeightClass={stockRowHeightClass}
+                            flashColumn={flashColumn}
                             selected={
                               selected?.boardKey === group.key &&
                               selected.thscode === row.thscode

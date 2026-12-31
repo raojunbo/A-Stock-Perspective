@@ -33,6 +33,33 @@ body {
   overflow-x: hidden;
 }
 
+/* 梯队网格选中日期列的整列闪光提示 */
+@keyframes column-flash {
+  0% {
+    opacity: 0.95;
+  }
+  55% {
+    opacity: 0.6;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.col-flash {
+  position: relative;
+}
+
+.col-flash::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+  background: rgba(250, 204, 21, 0.65);
+  animation: column-flash 900ms ease-out forwards;
+}
+
 /* 每日复盘编辑器页面内全屏：只在工作台主内容区铺满，保留左侧导航与顶部栏 */
 #daily-note-editor.md-editor-fullscreen {
   top: var(--notes-fs-top, 0px) !important;
